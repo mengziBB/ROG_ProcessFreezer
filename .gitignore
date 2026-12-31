@@ -1,0 +1,5 @@
+*.old
+hotkey.cfg
+*.pdb
+*.user
+.vs/
