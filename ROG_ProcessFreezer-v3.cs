@@ -727,6 +727,14 @@ namespace ROGProcessFreezer
 
             ContextMenuStrip trayMenu = new ContextMenuStrip();
             trayMenu.Items.Add("显示主窗口", null, (s, e) => RestoreFromTray());
+            ToolStripMenuItem autoStartItem = new ToolStripMenuItem("开机自启动");
+            autoStartItem.Checked = IsAutoStartEnabled();
+            autoStartItem.Click += delegate
+            {
+                bool target = !autoStartItem.Checked;
+                if (SetAutoStart(target)) autoStartItem.Checked = target;
+            };
+            trayMenu.Items.Add(autoStartItem);
             trayMenu.Items.Add("全部恢复运行（手动）", null, (s, e) => ResumeAllProcesses());
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("彻底退出程序", null, (s, e) => { isRealExit = true; Application.Exit(); });
@@ -858,6 +866,45 @@ namespace ROGProcessFreezer
                 trayIcon.Visible = false;
                 trayIcon.Dispose();
             };
+        }
+
+        // 开机自启动：写入当前用户注册表 Run 键，登录后以 --minimized 静默启动到托盘
+        private const string AutoStartRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string AutoStartValueName = "ROG_ProcessFreezer-v3";
+
+        private static string AutoStartCommand()
+        {
+            return "\"" + Application.ExecutablePath + "\" --minimized";
+        }
+
+        private static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AutoStartRegistryPath, false))
+                {
+                    if (key == null) return false;
+                    object value = key.GetValue(AutoStartValueName);
+                    string command = value as string;
+                    return command != null && command.Trim().Equals(AutoStartCommand(), StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool SetAutoStart(bool enabled)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(AutoStartRegistryPath))
+                {
+                    if (key == null) return false;
+                    if (enabled) key.SetValue(AutoStartValueName, AutoStartCommand(), Microsoft.Win32.RegistryValueKind.String);
+                    else key.DeleteValue(AutoStartValueName, false);
+                    return true;
+                }
+            }
+            catch { return false; }
         }
 
         // 深色玻璃胶囊（烟熏通透底 + 1px 渐变高光边）
