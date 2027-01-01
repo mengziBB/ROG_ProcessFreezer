@@ -112,6 +112,29 @@ docs/screenshot.png           界面截图
 
 ---
 
+## Rust 重构版（`Rust重构版/`）
+
+同一套界面的 **零外部依赖 Rust 重写版**（纯 Win32 + GDI+ + PDH FFI，不依赖 .NET），功能与 C# v3 对齐，并包含以下改进：
+
+- **更完整的窗口枚举**：除顶层可见窗口外，按线程枚举进程的弹窗/工具窗口，冻结前统一最小化、恢复时统一还原。
+- **热键防抖**：250ms 冷却 + 冻结成功后从候选列表移除目标，连续按不会重复命中同一进程。
+- **键盘可访问**：`Tab / Shift+Tab` 切换焦点（带白色焦点环），`Space / Enter` 触发当前控件。
+- **鼠标捕获**：按下后移出窗口不会卡在按下态，捕获丢失自动回弹。
+- **最小化恢复立即刷新**：恢复窗口时立刻重新采样，不再等待 2.5s 定时器。
+- **关机/注销回收更准确**：`WM_QUERYENDSESSION` 不误解冻，仅在 `WM_ENDSESSION` 确认结束时同步恢复全部已冻结进程。
+- **统一图标**：`app.rc` + `build.rs` 用 Windows SDK 的 `rc.exe` 将 `ROG_ProcessFreezer-v3.ico` 嵌入 exe；窗口与托盘图标也使用同一图标。
+
+构建（需 Rust MSVC 工具链 + PowerShell 7）：
+
+```pwsh
+cd .\Rust重构版
+.\build.ps1
+```
+
+产物为 `Rust重构版\ROG_ProcessFreezer-rs.exe`，详细说明见 [`Rust重构版/README.md`](Rust重构版/README.md)。
+
+---
+
 ## 技术说明
 
 - 挂起 / 恢复：`ntdll.dll` 的 `NtSuspendProcess` / `NtResumeProcess`，需 `PROCESS_SUSPEND_RESUME` 权限。

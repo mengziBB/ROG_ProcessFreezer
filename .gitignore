@@ -4,3 +4,4 @@ hotkey.cfg
 *.pdb
 *.user
 .vs/
+target/

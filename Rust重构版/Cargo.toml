@@ -1,0 +1,17 @@
+[package]
+name = "rog-process-freezer"
+version = "3.0.0"
+edition = "2021"
+description = "ROG 掌机进程冻结工具（Rust 零依赖原生 Win32 + GDI+ 重构版）"
+license = "MIT"
+
+[[bin]]
+name = "rog-process-freezer"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

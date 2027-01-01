@@ -1,0 +1,77 @@
+#![windows_subsystem = "windows"]
+
+mod app;
+mod config;
+mod process;
+mod theme;
+mod win32;
+
+use std::env;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let start_minimized = args.iter().any(|a| a.eq_ignore_ascii_case("--minimized"));
+
+    // 先提权再抢占单实例互斥锁，避免 UIPI 拦截唤起消息和父子锁冲突
+    if !win32::is_run_as_admin() {
+        if let Ok(exe) = env::current_exe() {
+            let verb = win32::to_wide("runas");
+            let file = win32::to_wide(&exe.to_string_lossy());
+            let params = if start_minimized {
+                win32::to_wide("--minimized")
+            } else {
+                win32::to_wide("")
+            };
+            let cwd_wide = env::current_dir()
+                .ok()
+                .map(|d| win32::to_wide(&d.to_string_lossy()));
+            let cwd_ptr = cwd_wide
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null());
+            unsafe {
+                let res = win32::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    cwd_ptr,
+                    win32::SW_SHOWNORMAL,
+                );
+                if (res as isize) > 32 {
+                    return;
+                }
+            }
+        }
+    }
+
+    let show_msg_name = win32::to_wide("ROG_ProcessFreezer_ShowExistingInstance");
+    let wm_show_self = unsafe { win32::RegisterWindowMessageW(show_msg_name.as_ptr()) };
+
+    let mutex_name = win32::to_wide("ROG_ProcessFreezer_SingleInstance_Mutex");
+    let mutex = unsafe { win32::CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    let already_exists = unsafe { win32::GetLastError() == win32::ERROR_ALREADY_EXISTS };
+
+    if already_exists {
+        if wm_show_self != 0 {
+            unsafe {
+                win32::PostMessageW(win32::HWND_BROADCAST, wm_show_self, 0, 0);
+            }
+        }
+        if !mutex.is_null() {
+            unsafe {
+                win32::CloseHandle(mutex);
+            }
+        }
+        return;
+    }
+
+    win32::enable_debug_privilege();
+    app::run(start_minimized, wm_show_self);
+
+    if !mutex.is_null() {
+        unsafe {
+            win32::CloseHandle(mutex);
+        }
+    }
+}
