@@ -80,17 +80,24 @@ cargo build --release
 | 自启注册表项 | `ROG_ProcessFreezer-v3` | `ROG_ProcessFreezer-rs`（避免与原版冲突） |
 | 配置文件 | 同目录 `hotkey.cfg`（完全兼容） | 同目录 `hotkey.cfg`（完全兼容） |
 
-## 更新检查（v3.3.0 新增，v3.4.0 支持应用内自动更新）
+## 更新检查（v3.3.0 新增，v3.5.0 按 BB-fgplayer 方案重构）
 
-- 程序启动后会在后台静默访问 GitHub 获取最新 Release（优先 GitHub Releases API，遇到匿名限流等失败自动回退解析 `releases/latest` 页面；经 WinINet，自动使用系统代理与证书链），之后每 6 小时定时检查一次。
-- 托盘右键菜单提供「检查更新」：点击后若窗口在托盘会先恢复到前台，底部提示条显示「正在检查更新…」；
-  - **没有新版本**：软件正中弹出一个大号胶囊气泡「当前已是最新版本 vX.Y.Z」，约 2.6 秒后自动消失。
-  - **有新版本**：弹出居中确认弹窗「发现新版本 vX.Y.Z / 是否立刻更新？」并提供「稍后」「立即更新」两个按钮（`Enter` 立即更新、`Esc` 稍后）。
-  - **应用内自动更新**：点击「立即更新」后无需离开软件——程序直接从 GitHub Release 下载新版 exe（`ROG_ProcessFreezer-rs.exe` 资产）到临时目录并校验，弹窗内实时显示下载进度；下载完成后自动退出旧进程，由内置更新引导程序把旧 exe 改名备份、将新版 exe 移动到原路径并重启新版，启动后正中气泡提示「已更新到 vX.Y.Z」。若替换失败会自动重启旧版本并提示「更新失败，已保留旧版本」。
-  - **检查失败**：底部提示条显示「检查更新失败，请检查网络后重试」。
-- 后台自动检查发现新版本时：窗口可见则弹出同样的确认弹窗；窗口藏在托盘时只发一次托盘气泡推送（每个版本只提醒一次）。托盘菜单顶部同时出现「发现新版本 vX.Y.Z · 立即更新」。
-- 发布新版本时，Release 需同时上传独立 `ROG_ProcessFreezer-rs.exe` 资产（应用内更新直接下载它）；缺失时也会按固定地址 `releases/download/<tag>/ROG_ProcessFreezer-rs.exe` 尝试。
-- 版本号为 `Cargo.toml` 中的 `version`（当前 `3.4.0`），与 Git tag / Release 版本对应即可。
+沿用“GitHub Releases 作为发布与分发中心”的方案（Android 安装环节替换为 Windows exe 自替换重启）：
+
+- **发布端规范**：`Cargo.toml` 的 `version` 使用语义化版本（如 `3.5.0`），Git tag 使用 `v3.5.0`；Release 上传独立 `ROG_ProcessFreezer-rs.exe`（应用内更新直接下载，按 `.exe` + 命名评分选择）与完整 zip；Release 说明中建议写一行 `SHA-256: <64位hex>`（客户端优先读取 GitHub API 附件 `digest`，缺失时再解析说明、网页附件或 Atom 里的 SHA-256）。
+- **检查更新流程**：
+  - 首选 GitHub Releases API（`Accept: application/vnd.github+json`、`User-Agent`、`X-GitHub-Api-Version`），解析 `tag_name`、`body` 更新说明（截断 4000 字）、`html_url`、`published_at` 与 `assets[]`（name / size / digest / browser_download_url）；版本号按段比较，缺失补 0。
+  - **403/429 处理**：读取 `X-RateLimit-Reset` / `Retry-After` 写入 `update.cfg` 的 `api_blocked_until_ms`（无响应头默认冷却 30 分钟、至少 5 分钟），冷却期内跳过 API。
+  - **自动降级到网页（不消耗 API 配额）**：请求 `releases/latest`（浏览器 UA，跟随重定向）从最终 URL 提取 tag；`releases.atom` 提取对应 `<entry>` 的更新说明 / 发布时间 / SHA-256；`releases/expanded_assets/<tag>` 解析附件直链、`&amp;` 还原、URL 解码文件名与附近片段里的 `sha256:<64hex>`；网页回退失败时合并展示 API 与网页错误。
+  - **自动检查频率**：启动时检查 + 成功检查后写入 `last_check_ms`，24 小时内不重复请求；手动“检查更新”不受冷却限制；失败时把上次检查时间回拨到约 5 分钟后可重试。
+  - **跳过此版本**：自动检查遇到用户点过“跳过此版本”的版本不再弹窗/推送（持久化在 `update.cfg` 的 `skipped_version`）；手动检查仍会显示。
+- **更新弹窗状态机**：`Confirm`（立即更新 / 跳过此版本 / 浏览器打开 / 稍后再说，展示更新说明摘要）→ `Downloading`（显示已下载字节 / 总大小 / 百分比进度条，可“取消下载”）→ `Ready`（下载并校验完成，“立即安装” / “稍后再说”）或 `Error`（“重试” / “关闭”）。下载中或待安装状态不会重复检查或清理已下载文件。
+- **下载与安全校验**：只允许 HTTPS 地址；大小上限 64MB；必须存在 64 位 SHA-256，缺失直接拒绝更新；64KB 缓冲流式写入 `%TEMP%\ROG_ProcessFreezer_updates\*.part`，约每 100ms 上报一次进度，取消/超限立即中止并删除 `.part`；下载完成后校验 MZ 头与 SHA-256（忽略大小写），通过后重命名为正式 `.exe` 进入 `Ready`。
+  - 说明：Windows 版没有 Android 的 APK 签名体系与代码签名证书，因此用 HTTPS + 发布方 SHA-256（GitHub 附件 digest）替代签名一致性校验。
+- **安装**：点击“立即安装”后启动临时目录里的更新引导程序并退出当前进程；引导程序等待旧进程退出 → 旧 exe 改名为 `.old` → 新版 exe 移动到原路径（跨卷则复制）→ 以 `--updated` 重启新版 → 清理备份；替换失败则重启旧版并提示“更新失败，已保留旧版本”。新版启动后窗口正中气泡显示“已更新到 vX.Y.Z”。
+- 窗口藏在托盘时：后台检查发现新版本只发一次托盘气泡推送，托盘菜单顶部出现「发现新版本 vX.Y.Z · 立即更新」，点击后恢复窗口并弹出确认弹窗。
+- **无新版本**：软件正中弹出大号胶囊气泡「当前已是最新版本 vX.Y.Z」，约 2.6 秒后自动消失。
+- 版本号为 `Cargo.toml` 中的 `version`（当前 `3.5.0`），与 Git tag / Release 版本对应即可。
 
 ## 许可证
 

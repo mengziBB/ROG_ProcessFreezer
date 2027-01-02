@@ -849,7 +849,7 @@ pub fn open_url(url: &str) {
     }
 }
 
-// WinINet：走系统代理/证书链，用于从 GitHub Releases 检查更新
+// WinINet：走系统代理/证书链，用于从 GitHub Releases 检查与下载更新
 pub const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
 pub const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
 pub const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
@@ -857,6 +857,10 @@ pub const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
 pub const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
 pub const INTERNET_OPTION_SEND_TIMEOUT: u32 = 3;
 pub const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 4;
+pub const INTERNET_OPTION_URL: u32 = 34;
+pub const HTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+pub const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
 #[link(name = "wininet")]
 extern "system" {
@@ -888,10 +892,54 @@ extern "system" {
         lpBuffer: *const c_void,
         dwBufferLength: u32,
     ) -> BOOL;
+    pub fn InternetQueryOptionW(
+        hInternet: HANDLE,
+        dwOption: u32,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut u32,
+    ) -> BOOL;
+    pub fn HttpQueryInfoW(
+        hRequest: HANDLE,
+        dwInfoLevel: u32,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut u32,
+        lpdwIndex: *mut u32,
+    ) -> BOOL;
 }
 
-/// 简单 HTTPS GET（仅用于更新检查，限制 512KB 响应体）
-pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> Result<String, String> {
+pub struct HttpResponse {
+    pub status: u32,
+    pub final_url: String,
+    pub body: String,
+    pub rate_limit_reset: Option<u64>,
+    pub retry_after: Option<u64>,
+}
+
+fn query_u32_option(handle: HANDLE, option: u32) -> Option<u32> {
+    unsafe {
+        let mut value: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        if InternetQueryOptionW(
+            handle,
+            option,
+            &mut value as *mut u32 as *mut c_void,
+            &mut len,
+        ) != 0
+        {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+/// HTTPS 请求并返回状态码、最终 URL、响应头中的限流信息与响应体（限制 8MB）
+pub fn http_get_response(
+    url: &str,
+    user_agent: &str,
+    accept: &str,
+    timeout_ms: i32,
+) -> Result<HttpResponse, String> {
     unsafe {
         let agent = to_wide(user_agent);
         let session = InternetOpenW(
@@ -931,8 +979,69 @@ pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> R
             InternetCloseHandle(session);
             return Err("网络请求失败".to_string());
         }
+
+        // 状态码
+        let mut status: u32 = 0;
+        {
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let mut index: u32 = 0;
+            HttpQueryInfoW(
+                req,
+                HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                &mut status as *mut u32 as *mut c_void,
+                &mut len,
+                &mut index,
+            );
+        }
+        // 原始响应头（用于解析限流头）
+        let mut rate_limit_reset: Option<u64> = None;
+        let mut retry_after: Option<u64> = None;
+        {
+            let mut buf = vec![0u16; 8192];
+            let mut len = (buf.len() * 2) as u32;
+            let mut index: u32 = 0;
+            if HttpQueryInfoW(
+                req,
+                HTTP_QUERY_RAW_HEADERS_CRLF,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                &mut index,
+            ) != 0
+            {
+                let chars = ((len as usize) / 2).min(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..chars]);
+                for line in raw.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("x-ratelimit-reset:") {
+                        rate_limit_reset = v.trim().parse::<u64>().ok();
+                    } else if let Some(v) = lower.strip_prefix("retry-after:") {
+                        retry_after = v.trim().parse::<u64>().ok();
+                    }
+                }
+            }
+        }
+        // 跟随重定向后的最终 URL
+        let mut final_url = url.to_string();
+        if let Some(url_len) = query_u32_option(req, INTERNET_OPTION_URL) {
+            let mut buf = vec![0u16; (url_len as usize / 2 + 2).max(260)];
+            let mut len = (buf.len() * 2) as u32;
+            if InternetQueryOptionW(
+                req,
+                INTERNET_OPTION_URL,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+            ) != 0
+            {
+                let chars = ((len as usize) / 2).min(buf.len());
+                let s = String::from_utf16_lossy(&buf[..chars]);
+                if !s.is_empty() {
+                    final_url = s;
+                }
+            }
+        }
+
         let mut out: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         loop {
             let mut read: u32 = 0;
             let ok = InternetReadFile(
@@ -949,25 +1058,43 @@ pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> R
             if read == 0 {
                 break;
             }
-            if out.len() + read as usize > 512 * 1024 {
+            if out.len() + read as usize > 8 * 1024 * 1024 {
                 break;
             }
             out.extend_from_slice(&buf[..read as usize]);
         }
         InternetCloseHandle(req);
         InternetCloseHandle(session);
-        String::from_utf8(out).map_err(|_| "响应不是有效的 UTF-8".to_string())
+        let body = String::from_utf8(out).map_err(|_| "响应不是有效的 UTF-8".to_string())?;
+        Ok(HttpResponse {
+            status,
+            final_url,
+            body,
+            rate_limit_reset,
+            retry_after,
+        })
     }
 }
 
-/// HTTPS 下载到本地文件（用于应用内自更新，流式写入并回调已接收字节数）
+/// 简单 HTTPS GET（保持旧接口：状态码 2xx 时返回响应体）
+pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> Result<String, String> {
+    let resp = http_get_response(url, user_agent, accept, timeout_ms)?;
+    if resp.status >= 200 && resp.status < 300 {
+        Ok(resp.body)
+    } else {
+        Err(format!("HTTP {}", resp.status))
+    }
+}
+
+/// HTTPS 下载到本地文件（应用内自更新）：
+/// 64KB 缓冲流式写入；progress 回调返回 false 时中止下载；超过 max_bytes 立即中止
 pub fn http_download(
     url: &str,
     user_agent: &str,
     dest_path: &str,
     timeout_ms: i32,
     max_bytes: usize,
-    mut on_progress: impl FnMut(u64),
+    mut on_progress: impl FnMut(u64) -> bool,
 ) -> Result<u64, String> {
     use std::io::Write;
     unsafe {
@@ -1009,6 +1136,23 @@ pub fn http_download(
             InternetCloseHandle(session);
             return Err("无法连接下载服务器".to_string());
         }
+        let mut status: u32 = 0;
+        {
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let mut index: u32 = 0;
+            HttpQueryInfoW(
+                req,
+                HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                &mut status as *mut u32 as *mut c_void,
+                &mut len,
+                &mut index,
+            );
+        }
+        if status != 0 && (status < 200 || status >= 300) {
+            InternetCloseHandle(req);
+            InternetCloseHandle(session);
+            return Err(format!("下载失败（HTTP {}）", status));
+        }
         let mut file = match std::fs::File::create(dest_path) {
             Ok(f) => f,
             Err(_) => {
@@ -1018,7 +1162,7 @@ pub fn http_download(
             }
         };
         let mut total: u64 = 0;
-        let mut buf = [0u8; 8192];
+        let mut buf = vec![0u8; 64 * 1024];
         let result: Result<u64, String> = loop {
             let mut read: u32 = 0;
             let ok = InternetReadFile(
@@ -1034,13 +1178,15 @@ pub fn http_download(
                 break Ok(total);
             }
             if total as usize + read as usize > max_bytes {
-                break Err("更新包体积异常".to_string());
+                break Err("更新包体积超出限制".to_string());
             }
             if file.write_all(&buf[..read as usize]).is_err() {
                 break Err("写入更新文件失败".to_string());
             }
             total += read as u64;
-            on_progress(total);
+            if !on_progress(total) {
+                break Err("已取消下载".to_string());
+            }
         };
         drop(file);
         InternetCloseHandle(req);
