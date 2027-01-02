@@ -11,18 +11,31 @@ use std::env;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // 更新引导模式：在提权/单实例/建窗之前执行，由它在旧进程退出后替换 exe 并启动新版
+    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+        update::run_apply_update(&args[pos + 1..]);
+        return;
+    }
     let start_minimized = args.iter().any(|a| a.eq_ignore_ascii_case("--minimized"));
+    let just_updated = args.iter().any(|a| a.eq_ignore_ascii_case("--updated"));
+    let update_failed = args.iter().any(|a| a.eq_ignore_ascii_case("--update-failed"));
 
     // 先提权再抢占单实例互斥锁，避免 UIPI 拦截唤起消息和父子锁冲突
     if !win32::is_run_as_admin() {
         if let Ok(exe) = env::current_exe() {
             let verb = win32::to_wide("runas");
             let file = win32::to_wide(&exe.to_string_lossy());
-            let params = if start_minimized {
-                win32::to_wide("--minimized")
-            } else {
-                win32::to_wide("")
-            };
+            let mut forwarded: Vec<&str> = Vec::new();
+            if start_minimized {
+                forwarded.push("--minimized");
+            }
+            if just_updated {
+                forwarded.push("--updated");
+            }
+            if update_failed {
+                forwarded.push("--update-failed");
+            }
+            let params = win32::to_wide(&forwarded.join(" "));
             let cwd_wide = env::current_dir()
                 .ok()
                 .map(|d| win32::to_wide(&d.to_string_lossy()));
@@ -73,7 +86,7 @@ fn main() {
     }
 
     win32::enable_debug_privilege();
-    app::run(start_minimized, wm_show_self);
+    app::run(start_minimized, wm_show_self, just_updated, update_failed);
 
     if !mutex.is_null() {
         unsafe {

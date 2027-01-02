@@ -59,6 +59,7 @@ pub const REG_SZ: u32 = 1;
 // Process access & toolhelp
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 pub const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 pub const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004u32 as NTSTATUS;
@@ -438,6 +439,7 @@ extern "system" {
     pub fn GetCurrentProcessId() -> u32;
     pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
     pub fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: BOOL, lpName: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
@@ -955,6 +957,98 @@ pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> R
         InternetCloseHandle(req);
         InternetCloseHandle(session);
         String::from_utf8(out).map_err(|_| "响应不是有效的 UTF-8".to_string())
+    }
+}
+
+/// HTTPS 下载到本地文件（用于应用内自更新，流式写入并回调已接收字节数）
+pub fn http_download(
+    url: &str,
+    user_agent: &str,
+    dest_path: &str,
+    timeout_ms: i32,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64, String> {
+    use std::io::Write;
+    unsafe {
+        let agent = to_wide(user_agent);
+        let session = InternetOpenW(
+            agent.as_ptr(),
+            INTERNET_OPEN_TYPE_PRECONFIG,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("初始化网络失败".to_string());
+        }
+        let timeout = timeout_ms.max(1000);
+        for opt in [
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            INTERNET_OPTION_SEND_TIMEOUT,
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+        ] {
+            InternetSetOptionW(
+                session,
+                opt,
+                &timeout as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        let wurl = to_wide(url);
+        let headers = to_wide("Accept: application/octet-stream\r\n");
+        let req = InternetOpenUrlW(
+            session,
+            wurl.as_ptr(),
+            headers.as_ptr(),
+            (headers.len().saturating_sub(1)) as u32,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE,
+            0,
+        );
+        if req.is_null() {
+            InternetCloseHandle(session);
+            return Err("无法连接下载服务器".to_string());
+        }
+        let mut file = match std::fs::File::create(dest_path) {
+            Ok(f) => f,
+            Err(_) => {
+                InternetCloseHandle(req);
+                InternetCloseHandle(session);
+                return Err("无法创建临时更新文件".to_string());
+            }
+        };
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 8192];
+        let result: Result<u64, String> = loop {
+            let mut read: u32 = 0;
+            let ok = InternetReadFile(
+                req,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut read,
+            );
+            if ok == 0 {
+                break Err("下载中断".to_string());
+            }
+            if read == 0 {
+                break Ok(total);
+            }
+            if total as usize + read as usize > max_bytes {
+                break Err("更新包体积异常".to_string());
+            }
+            if file.write_all(&buf[..read as usize]).is_err() {
+                break Err("写入更新文件失败".to_string());
+            }
+            total += read as u64;
+            on_progress(total);
+        };
+        drop(file);
+        InternetCloseHandle(req);
+        InternetCloseHandle(session);
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest_path);
+        }
+        result
     }
 }
 

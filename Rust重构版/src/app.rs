@@ -131,6 +131,12 @@ enum WorkerEvent {
         manual: bool,
         result: Result<Option<UpdateInfo>, String>,
     },
+    UpdateProgress {
+        received: u64,
+    },
+    UpdateDownloaded {
+        result: Result<PathBuf, String>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -284,9 +290,14 @@ struct AppState {
     dialog_visible: bool,
     dialog_version: String,
     dialog_url: String,
+    dialog_download_url: String,
+    dialog_downloading: bool,
+    dialog_status: String,
+    dialog_error: Option<String>,
     dialog_rect: RectF,
     dialog_yes_rect: RectF,
     dialog_no_rect: RectF,
+    exit_requested: bool,
     tracking_mouse: bool,
     sort_col: SortColumn,
     sort_desc: bool,
@@ -375,9 +386,14 @@ impl AppState {
             dialog_visible: false,
             dialog_version: String::new(),
             dialog_url: String::new(),
+            dialog_download_url: String::new(),
+            dialog_downloading: false,
+            dialog_status: String::new(),
+            dialog_error: None,
             dialog_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             dialog_yes_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             dialog_no_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            exit_requested: false,
             tracking_mouse: false,
             sort_col: SortColumn::Gpu,
             sort_desc: true,
@@ -599,6 +615,10 @@ impl AppState {
         self.dialog_visible = true;
         self.dialog_version = info.version.clone();
         self.dialog_url = info.url.clone();
+        self.dialog_download_url = info.download_url.clone();
+        self.dialog_downloading = false;
+        self.dialog_status.clear();
+        self.dialog_error = None;
         self.toast_text.clear();
         self.toast_url = None;
         self.toast_until = None;
@@ -609,11 +629,45 @@ impl AppState {
 
     fn close_update_dialog(&mut self) {
         self.dialog_visible = false;
+        self.dialog_downloading = false;
+        self.dialog_error = None;
+        self.dialog_status.clear();
         self.hovered = None;
         self.dialog_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         self.dialog_yes_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         self.dialog_no_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         self.invalidate();
+    }
+
+    /// 点击“立即更新”：后台下载新版 exe，完成后启动更新引导程序并退出当前进程以完成替换与重启
+    fn start_update_download(&mut self) {
+        if self.dialog_downloading || self.dialog_download_url.is_empty() {
+            return;
+        }
+        self.dialog_downloading = true;
+        self.dialog_error = None;
+        self.dialog_status = "正在连接 GitHub…".to_string();
+        self.invalidate();
+        let info = UpdateInfo {
+            version: self.dialog_version.clone(),
+            url: self.dialog_url.clone(),
+            download_url: self.dialog_download_url.clone(),
+        };
+        let tx = self.tx_events.clone();
+        let hwnd_val = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let result = update::download_update(&info, APP_VERSION, |received| {
+                let _ = progress_tx.send(WorkerEvent::UpdateProgress { received });
+                unsafe {
+                    win32::PostMessageW(hwnd_val as HWND, win32::WM_SAMPLE_DONE, 0, 0);
+                }
+            });
+            let _ = tx.send(WorkerEvent::UpdateDownloaded { result });
+            unsafe {
+                win32::PostMessageW(hwnd_val as HWND, win32::WM_SAMPLE_DONE, 0, 0);
+            }
+        });
     }
 
     fn toast_is_active(&self) -> bool {
@@ -860,6 +914,36 @@ impl AppState {
                         }
                     }
                 }
+                WorkerEvent::UpdateProgress { received } => {
+                    if self.dialog_visible && self.dialog_downloading {
+                        self.dialog_status = format!("正在下载更新… {} KB", received / 1024);
+                        self.invalidate();
+                    }
+                }
+                WorkerEvent::UpdateDownloaded { result } => {
+                    if !self.dialog_downloading {
+                        continue;
+                    }
+                    match result {
+                        Ok(path) => match update::spawn_apply_update(&path) {
+                            Ok(()) => {
+                                self.dialog_status = "下载完成，正在重启并应用更新…".to_string();
+                                self.exit_requested = true;
+                                self.invalidate();
+                            }
+                            Err(e) => {
+                                self.dialog_downloading = false;
+                                self.dialog_error = Some(e);
+                                self.invalidate();
+                            }
+                        },
+                        Err(e) => {
+                            self.dialog_downloading = false;
+                            self.dialog_error = Some(e);
+                            self.invalidate();
+                        }
+                    }
+                }
             }
         }
     }
@@ -905,13 +989,15 @@ impl AppState {
                 }
             }
             HitId::DialogYes => {
-                let url = self.dialog_url.clone();
-                self.close_update_dialog();
-                if !url.is_empty() {
-                    win32::open_url(&url);
+                if self.dialog_downloading || self.dialog_error.is_some() {
+                    return PostAction::None;
                 }
+                self.start_update_download();
             }
             HitId::DialogNo => {
+                if self.dialog_downloading {
+                    return PostAction::None;
+                }
                 self.close_update_dialog();
             }
         }
@@ -1183,25 +1269,38 @@ impl AppState {
             RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
         };
 
-        // 发现新版本时的确认弹窗：居中卡片 + “稍后”“立即更新”两个胶囊按钮
+        // 发现新版本时的确认/下载/失败弹窗：居中卡片 + 胶囊按钮（按阶段变化）
         if self.dialog_visible {
             let cw = (w - 80.0).clamp(380.0, 460.0);
-            let ch = 228.0f32;
+            let ch = 232.0f32;
             let card = RectF {
                 x: (w - cw) / 2.0,
                 y: (h - ch) / 2.0,
                 width: cw,
                 height: ch,
             };
-            let bw = 150.0f32;
-            let bh = 42.0f32;
-            let gap = 16.0f32;
-            let total = bw * 2.0 + gap;
-            let bx = card.x + (cw - total) / 2.0;
-            let by = card.y + ch - 62.0;
             self.dialog_rect = card;
-            self.dialog_no_rect = RectF { x: bx, y: by, width: bw, height: bh };
-            self.dialog_yes_rect = RectF { x: bx + bw + gap, y: by, width: bw, height: bh };
+            let zero = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            if self.dialog_downloading {
+                self.dialog_no_rect = zero;
+                self.dialog_yes_rect = zero;
+            } else if self.dialog_error.is_some() {
+                let bw = 150.0f32;
+                let bh = 42.0f32;
+                let bx = card.x + (cw - bw) / 2.0;
+                let by = card.y + ch - 62.0;
+                self.dialog_no_rect = RectF { x: bx, y: by, width: bw, height: bh };
+                self.dialog_yes_rect = zero;
+            } else {
+                let bw = 150.0f32;
+                let bh = 42.0f32;
+                let gap = 16.0f32;
+                let total = bw * 2.0 + gap;
+                let bx = card.x + (cw - total) / 2.0;
+                let by = card.y + ch - 62.0;
+                self.dialog_no_rect = RectF { x: bx, y: by, width: bw, height: bh };
+                self.dialog_yes_rect = RectF { x: bx + bw + gap, y: by, width: bw, height: bh };
+            }
         } else {
             self.dialog_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
             self.dialog_yes_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
@@ -1211,7 +1310,7 @@ impl AppState {
 
     fn hit_test(&self, px: f32, py: f32) -> Option<HitId> {
         if self.dialog_visible {
-            let inside = |r: RectF| px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height;
+            let inside = |r: RectF| r.width > 1.0 && px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height;
             if inside(self.dialog_yes_rect) {
                 return Some(HitId::DialogYes);
             }
@@ -1403,17 +1502,26 @@ impl AppState {
         if card.width <= 1.0 || card.height <= 1.0 {
             return;
         }
+        let failed = self.dialog_error.is_some();
+        let edge_top = if failed { UiTheme::WARM_TOP } else { UiTheme::ACTIVE_EDGE_TOP };
+        let edge_bottom = if failed { UiTheme::WARM_BOTTOM } else { UiTheme::ACTIVE_EDGE_BOTTOM };
         theme::draw_rounded_card(
             g,
             card,
             24.0,
             theme::argb(248, 28, 40, 64),
             theme::argb(240, 15, 21, 35),
-            UiTheme::ACTIVE_EDGE_TOP,
-            UiTheme::ACTIVE_EDGE_BOTTOM,
+            edge_top,
+            edge_bottom,
             true,
         );
-        let title = format!("发现新版本 {}", self.dialog_version);
+        let title = if failed {
+            "更新失败".to_string()
+        } else if self.dialog_downloading {
+            format!("正在更新到 {}", self.dialog_version)
+        } else {
+            format!("发现新版本 {}", self.dialog_version)
+        };
         let title_rect = RectF {
             x: card.x + 20.0,
             y: card.y + 26.0,
@@ -1429,52 +1537,97 @@ impl AppState {
             UiTheme::WHITE,
             false,
         );
-        let msg_rect = RectF {
-            x: card.x + 24.0,
-            y: card.y + 72.0,
-            width: card.width - 48.0,
-            height: 58.0,
-        };
-        theme::draw_text_fmt(
-            g,
-            "是否立刻更新？确认后将打开 GitHub 发布页下载新版本。",
-            self.fonts.row_sub,
-            self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
-            msg_rect,
-            UiTheme::TEXT_SECONDARY,
-            false,
-        );
 
-        let buttons = [
-            (HitId::DialogNo, self.dialog_no_rect, false, "稍后"),
-            (HitId::DialogYes, self.dialog_yes_rect, true, "立即更新"),
-        ];
-        for (id, rect, primary, label) in buttons {
-            if rect.width <= 1.0 {
-                continue;
-            }
-            let hovered = self.hovered == Some(id);
-            let pressed = self.pressed == Some(id);
-            let scale = self.scale_of(id);
-            let style = if primary {
-                CapsuleStyle::primary()
-            } else {
-                CapsuleStyle::glass()
+        if let Some(ref err) = self.dialog_error {
+            let err_rect = RectF {
+                x: card.x + 24.0,
+                y: card.y + 70.0,
+                width: card.width - 48.0,
+                height: 28.0,
             };
-            let (ft, fb, et, eb) = style.resolve(hovered, pressed);
-            self.with_scale(g, rect, scale, |gg| {
-                theme::draw_rounded_card(*gg, rect, 999.0, ft, fb, et, eb, true);
-                theme::draw_text_fmt(
-                    *gg,
-                    label,
-                    self.fonts.btn,
-                    self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
-                    rect,
-                    UiTheme::WHITE,
-                    primary,
-                );
-            });
+            theme::draw_text_fmt(
+                g,
+                err,
+                self.fonts.row_sub,
+                self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                err_rect,
+                UiTheme::FROZEN_SUB_TEXT,
+                false,
+            );
+            let hint_rect = RectF {
+                x: card.x + 24.0,
+                y: card.y + 100.0,
+                width: card.width - 48.0,
+                height: 30.0,
+            };
+            theme::draw_text_fmt(
+                g,
+                "可关闭后重试，或前往 GitHub 发布页手动下载。",
+                self.fonts.row_metric_sub,
+                self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                hint_rect,
+                UiTheme::TEXT_SECONDARY,
+                false,
+            );
+        } else {
+            let msg = if self.dialog_downloading {
+                self.dialog_status.clone()
+            } else {
+                "是否立刻更新？将自动下载并替换当前程序，完成后自动重启。".to_string()
+            };
+            let msg_rect = RectF {
+                x: card.x + 24.0,
+                y: card.y + 74.0,
+                width: card.width - 48.0,
+                height: 54.0,
+            };
+            theme::draw_text_fmt(
+                g,
+                &msg,
+                self.fonts.row_sub,
+                self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                msg_rect,
+                UiTheme::TEXT_SECONDARY,
+                false,
+            );
         }
+
+        if self.dialog_downloading {
+            return;
+        }
+        if failed {
+            self.paint_dialog_button(g, HitId::DialogNo, self.dialog_no_rect, false, "关闭");
+        } else {
+            self.paint_dialog_button(g, HitId::DialogNo, self.dialog_no_rect, false, "稍后");
+            self.paint_dialog_button(g, HitId::DialogYes, self.dialog_yes_rect, true, "立即更新");
+        }
+    }
+
+    unsafe fn paint_dialog_button(&self, g: *mut GpGraphics, id: HitId, rect: RectF, primary: bool, label: &str) {
+        if rect.width <= 1.0 || rect.height <= 1.0 {
+            return;
+        }
+        let hovered = self.hovered == Some(id);
+        let pressed = self.pressed == Some(id);
+        let scale = self.scale_of(id);
+        let style = if primary {
+            CapsuleStyle::primary()
+        } else {
+            CapsuleStyle::glass()
+        };
+        let (ft, fb, et, eb) = style.resolve(hovered, pressed);
+        self.with_scale(g, rect, scale, |gg| {
+            theme::draw_rounded_card(*gg, rect, 999.0, ft, fb, et, eb, true);
+            theme::draw_text_fmt(
+                *gg,
+                label,
+                self.fonts.btn,
+                self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                rect,
+                UiTheme::WHITE,
+                primary,
+            );
+        });
     }
 
     unsafe fn with_scale<F: FnOnce(&mut *mut GpGraphics)>(&self, g: *mut GpGraphics, rect: RectF, scale: f32, f: F) {
@@ -1902,13 +2055,21 @@ unsafe fn perform_click(ptr: *mut AppState, hwnd: HWND, id: HitId) {
     apply_post_action(ptr, hwnd, action);
 }
 
-unsafe fn open_update_url(ptr: *mut AppState) {
-    let url = {
-        let s = &mut *ptr;
-        s.update_available.as_ref().map(|u| u.url.clone())
+unsafe fn open_update_url(ptr: *mut AppState, hwnd: HWND) {
+    let info = {
+        let s = &*ptr;
+        s.update_available.clone()
     };
-    if let Some(u) = url {
-        win32::open_url(&u);
+    if let Some(info) = info {
+        let hidden = {
+            let s = &*ptr;
+            s.is_hidden
+        };
+        if hidden {
+            restore_from_tray(ptr, hwnd);
+        }
+        let s = &mut *ptr;
+        s.show_update_dialog(&info);
     }
 }
 
@@ -1919,7 +2080,7 @@ unsafe fn show_tray_menu(ptr: *mut AppState, hwnd: HWND) {
         (
             s.update_available
                 .as_ref()
-                .map(|u| format!("发现新版本 {} · 前往下载", u.version)),
+                .map(|u| format!("发现新版本 {} · 立即更新", u.version)),
             config::is_auto_start_enabled(),
         )
     };
@@ -2078,8 +2239,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         win32::WM_SAMPLE_DONE => {
-            let s = &mut *ptr;
-            s.on_worker_events();
+            let exit_now = {
+                let s = &mut *ptr;
+                s.on_worker_events();
+                s.exit_requested
+            };
+            if exit_now {
+                {
+                    let s = &mut *ptr;
+                    s.is_real_exit = true;
+                    s.resume_all_sync();
+                }
+                win32::DestroyWindow(hwnd);
+            }
             0
         }
         win32::WM_HOTKEY => {
@@ -2095,8 +2267,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let handled = {
                 let s = &mut *ptr;
                 if s.dialog_visible {
-                    if msg == win32::WM_KEYDOWN {
-                        if vk == win32::VK_RETURN {
+                    if msg == win32::WM_KEYDOWN && !s.dialog_downloading {
+                        if s.dialog_error.is_some() {
+                            if vk == win32::VK_RETURN || vk == win32::VK_ESCAPE {
+                                click_to_run = Some(HitId::DialogNo);
+                            }
+                        } else if vk == win32::VK_RETURN {
                             click_to_run = Some(HitId::DialogYes);
                         } else if vk == win32::VK_ESCAPE {
                             click_to_run = Some(HitId::DialogNo);
@@ -2258,7 +2434,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else if ev == win32::WM_RBUTTONUP {
                 show_tray_menu(ptr, hwnd);
             } else if ev == win32::NIN_BALLOONUSERCLICK {
-                open_update_url(ptr);
+                open_update_url(ptr, hwnd);
             }
             0
         }
@@ -2270,7 +2446,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let enabled = config::is_auto_start_enabled();
                     let _ = config::set_auto_start(!enabled);
                 }
-                MENU_UPDATE_OPEN => open_update_url(ptr),
+                MENU_UPDATE_OPEN => open_update_url(ptr, hwnd),
                 MENU_UPDATE_CHECK => {
                     // 手动检查更新：若窗口藏在托盘则先恢复到前台，确保结果提示条一定能被看到
                     let hidden = {
@@ -2341,7 +2517,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-pub fn run(start_minimized: bool, wm_show_self: u32) {
+pub fn run(start_minimized: bool, wm_show_self: u32, just_updated: bool, update_failed: bool) {
     unsafe {
         let mut gdiplus_token: usize = 0;
         let startup_input = GdiplusStartupInput {
@@ -2444,6 +2620,15 @@ pub fn run(start_minimized: bool, wm_show_self: u32) {
             win32::SetTimer(hwnd, TIMER_REFRESH_ID, 2500, 0);
             let st = &mut *state_ptr;
             st.request_sample(false, false);
+            if just_updated {
+                st.show_center_notice(
+                    &format!("已更新到 v{}", APP_VERSION),
+                    ToastKind::Success,
+                    3000,
+                );
+            } else if update_failed {
+                st.show_center_notice("更新失败，已保留旧版本", ToastKind::Error, 4000);
+            }
         }
 
         let mut msg = MSG::default();
