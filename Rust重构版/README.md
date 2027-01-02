@@ -80,6 +80,13 @@ cargo build --release
 | 自启注册表项 | `ROG_ProcessFreezer-v3` | `ROG_ProcessFreezer-rs`（避免与原版冲突） |
 | 配置文件 | 同目录 `hotkey.cfg`（完全兼容） | 同目录 `hotkey.cfg`（完全兼容） |
 
+## 更新检查（v3.3.0 新增）
+
+- 程序启动后会在后台静默访问 GitHub 获取最新 Release（优先 GitHub Releases API，遇到匿名限流等失败自动回退解析 `releases/latest` 页面；经 WinINet，自动使用系统代理与证书链），之后每 6 小时定时检查一次。
+- 发现比当前版本更新的 Release 时：窗口内底部弹出可点击的蓝色胶囊提示条「发现新版本 vX.Y.Z · 点击前往下载」；后台自动检查还会额外发一次托盘气泡推送（每个版本只提醒一次）。点击提示条、气泡或托盘菜单项都会用默认浏览器打开发布页。
+- 托盘右键菜单提供「检查更新」：点击后若窗口在托盘会先恢复到前台，底部提示条依次显示「正在检查更新…」→「当前已是最新版本 vX.Y.Z」/「发现新版本 vX.Y.Z · 点击前往下载」/「检查更新失败，请检查网络后重试」。
+- 版本号为 `Cargo.toml` 中的 `version`（当前 `3.3.0`），与 Git tag / Release 版本对应即可。
+
 ## 许可证
 
 [MIT](LICENSE)

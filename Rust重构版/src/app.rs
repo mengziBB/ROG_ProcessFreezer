@@ -3,6 +3,7 @@ use crate::process::{
     self, ProcItem, ProcessMonitor, SortColumn, MAX_DISPLAY_ROWS,
 };
 use crate::theme::{self, CapsuleStyle, UiTheme};
+use crate::update::{self, UpdateInfo};
 use crate::win32::{
     self, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPen, GpSolidFill,
     GdiplusStartupInput, HICON, HWND, LPARAM, LRESULT, MINMAXINFO, MSG, NOTIFYICONDATAW,
@@ -16,11 +17,19 @@ use std::time::{Duration, Instant};
 const HOTKEY_ID: i32 = 0x5247;
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
+const TIMER_UPDATE_ID: usize = 3;
+const TIMER_TOAST_ID: usize = 4;
+
+const UPDATE_INTERVAL_MS: u32 = 6 * 60 * 60 * 1000;
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SAMPLE_WATCHDOG: Duration = Duration::from_secs(5);
 
 const MENU_SHOW: usize = 1001;
 const MENU_AUTOSTART: usize = 1002;
 const MENU_RESUME_ALL: usize = 1003;
 const MENU_EXIT: usize = 1004;
+const MENU_UPDATE_OPEN: usize = 1005;
+const MENU_UPDATE_CHECK: usize = 1006;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum HitId {
@@ -32,6 +41,15 @@ enum HitId {
     HeaderGpu,
     HeaderCpu,
     Row(usize),
+    Toast,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Success,
+    Error,
+    Update,
 }
 
 struct HitRect {
@@ -107,6 +125,16 @@ enum WorkerEvent {
         active: Vec<ProcItem>,
         for_hotkey: bool,
     },
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PostAction {
+    None,
+    SetTopMost(bool),
 }
 
 struct SharedState {
@@ -238,7 +266,18 @@ struct AppState {
     is_hotkey_registered: bool,
     is_recording_hotkey: bool,
     is_hotkey_processing: bool,
-    is_sampling: bool,
+    sample_in_flight: bool,
+    sample_started_at: Option<Instant>,
+    pending_hotkey_sample: bool,
+    update_checking: bool,
+    update_available: Option<UpdateInfo>,
+    update_last_check: Option<Instant>,
+    update_notified_tag: Option<String>,
+    toast_text: String,
+    toast_kind: ToastKind,
+    toast_url: Option<String>,
+    toast_until: Option<Instant>,
+    toast_rect: RectF,
     tracking_mouse: bool,
     sort_col: SortColumn,
     sort_desc: bool,
@@ -278,6 +317,7 @@ fn hit_key(id: HitId) -> u8 {
         HitId::HeaderGpu => 5,
         HitId::HeaderCpu => 6,
         HitId::Row(i) => 10 + (i as u8),
+        HitId::Toast => 7,
     }
 }
 
@@ -292,7 +332,7 @@ impl AppState {
         }));
         let monitor = Arc::new(Mutex::new(ProcessMonitor::new(self_pid)));
         let fonts = unsafe { Fonts::create() };
-        let icon = win32::load_shell32_icon(27);
+        let icon = win32::load_app_icon();
         let hand_cursor = unsafe { win32::LoadCursorW(std::ptr::null_mut(), win32::IDC_HAND) };
         let arrow_cursor = unsafe { win32::LoadCursorW(std::ptr::null_mut(), win32::IDC_ARROW) };
 
@@ -308,7 +348,18 @@ impl AppState {
             is_hotkey_registered: false,
             is_recording_hotkey: false,
             is_hotkey_processing: false,
-            is_sampling: false,
+            sample_in_flight: false,
+            sample_started_at: None,
+            pending_hotkey_sample: false,
+            update_checking: false,
+            update_available: None,
+            update_last_check: None,
+            update_notified_tag: None,
+            toast_text: String::new(),
+            toast_kind: ToastKind::Info,
+            toast_url: None,
+            toast_until: None,
+            toast_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             tracking_mouse: false,
             sort_col: SortColumn::Gpu,
             sort_desc: true,
@@ -414,11 +465,28 @@ impl AppState {
         }
     }
 
-    fn enter_sleep_mode(&mut self) {
+    fn show_balloon(&self, title: &str, info: &str) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hwnd = self.hwnd;
+            nid.u_id = 1;
+            nid.u_flags = win32::NIF_INFO;
+            win32::copy_to_wide_buf(&mut nid.sz_info_title, title);
+            win32::copy_to_wide_buf(&mut nid.sz_info, info);
+            nid.dw_info_flags = win32::NIIF_INFO;
+            win32::Shell_NotifyIconW(win32::NIM_MODIFY, &nid);
+        }
+    }
+
+    /// 进入托盘的纯状态整理：不调用会同步派发消息的 Win32 API（ShowWindow 由调用方在借用结束后执行）
+    fn prepare_sleep_mode(&mut self) {
         unsafe {
             win32::KillTimer(self.hwnd, TIMER_REFRESH_ID);
             win32::KillTimer(self.hwnd, TIMER_ANIM_ID);
-            win32::ShowWindow(self.hwnd, win32::SW_HIDE);
         }
         self.is_hidden = true;
         self.anims.clear();
@@ -434,23 +502,16 @@ impl AppState {
         win32::trim_working_set();
     }
 
-    fn restore_from_tray(&mut self) {
-        unsafe {
-            win32::ShowWindow(self.hwnd, win32::SW_SHOWNORMAL);
-            win32::ShowWindow(self.hwnd, win32::SW_RESTORE);
-            win32::SetForegroundWindow(self.hwnd);
-            win32::SetTimer(self.hwnd, TIMER_REFRESH_ID, 2500, 0);
+    /// 单飞采样：同一时刻只允许一条采样线程；热键遇到采样进行中则登记 pending，等本次结果到达后立刻处理
+    fn request_sample(&mut self, force_fresh_cpu: bool, for_hotkey: bool) -> bool {
+        if self.sample_in_flight {
+            if for_hotkey {
+                self.pending_hotkey_sample = true;
+            }
+            return false;
         }
-        self.is_hidden = false;
-        self.request_sample(false, false);
-        self.invalidate();
-    }
-
-    fn request_sample(&mut self, force_fresh_cpu: bool, for_hotkey: bool) {
-        if self.is_sampling && !for_hotkey {
-            return;
-        }
-        self.is_sampling = true;
+        self.sample_in_flight = true;
+        self.sample_started_at = Some(Instant::now());
         let monitor = Arc::clone(&self.monitor);
         let shared = Arc::clone(&self.shared);
         let tx = self.tx_events.clone();
@@ -466,6 +527,76 @@ impl AppState {
                 active: res.active_list,
                 for_hotkey,
             });
+            unsafe {
+                win32::PostMessageW(hwnd_val as HWND, win32::WM_SAMPLE_DONE, 0, 0);
+            }
+        });
+        true
+    }
+
+    /// 看门狗：万一采样完成消息丢失，5 秒后自动解锁，避免热键/刷新永久卡住
+    fn reap_stale_sample(&mut self) {
+        if !self.sample_in_flight {
+            return;
+        }
+        let stale = self
+            .sample_started_at
+            .map(|t| t.elapsed() > SAMPLE_WATCHDOG)
+            .unwrap_or(true);
+        if !stale {
+            return;
+        }
+        // 先尝试从通道取回已经完成但没收到通知的结果
+        self.on_worker_events();
+        if self.sample_in_flight {
+            self.sample_in_flight = false;
+            self.sample_started_at = None;
+            self.pending_hotkey_sample = false;
+            self.is_hotkey_processing = false;
+            self.hotkey_cooldown_until = Some(Instant::now() + Duration::from_millis(250));
+            self.invalidate();
+        }
+    }
+
+    fn show_toast(&mut self, text: &str, kind: ToastKind, url: Option<String>, duration_ms: u64) {
+        self.toast_text = text.to_string();
+        self.toast_kind = kind;
+        self.toast_url = url;
+        self.toast_until = Some(Instant::now() + Duration::from_millis(duration_ms));
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            win32::SetTimer(self.hwnd, TIMER_TOAST_ID, 100, 0);
+        }
+        self.invalidate();
+    }
+
+    fn toast_is_active(&self) -> bool {
+        !self.toast_text.is_empty()
+            && self
+                .toast_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false)
+    }
+
+    fn request_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            if manual {
+                self.show_toast("正在检查更新，请稍候…", ToastKind::Info, None, 3000);
+                self.show_balloon("检查更新", "正在检查更新，请稍候…");
+            }
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.show_toast("正在检查更新…", ToastKind::Info, None, 15000);
+        }
+        let tx = self.tx_events.clone();
+        let hwnd_val = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let result = update::check_for_update(APP_VERSION);
+            let _ = tx.send(WorkerEvent::UpdateChecked { manual, result });
             unsafe {
                 win32::PostMessageW(hwnd_val as HWND, win32::WM_SAMPLE_DONE, 0, 0);
             }
@@ -512,7 +643,10 @@ impl AppState {
                 .unwrap_or(true);
 
         if need_fresh {
-            self.request_sample(true, true);
+            // 采样已在飞行中则挂起 pending，等本次结果到达后由 on_worker_events 统一处理
+            if !self.request_sample(true, true) {
+                self.pending_hotkey_sample = true;
+            }
             return;
         }
 
@@ -529,12 +663,15 @@ impl AppState {
 
         if let Some(mut item) = target {
             self.do_suspend_item(&mut item);
-            self.request_sample(false, false);
-        } else {
-            self.request_sample(true, true);
+            // 托盘隐藏时不要重新拉起采样/缓存，保持 enter_sleep_mode 释放后的低占用状态
+            if !self.is_hidden {
+                self.request_sample(false, false);
+            }
+            self.hotkey_cooldown_until = Some(Instant::now() + Duration::from_millis(250));
+            self.is_hotkey_processing = false;
+        } else if !self.request_sample(true, true) {
+            self.pending_hotkey_sample = true;
         }
-        self.hotkey_cooldown_until = Some(Instant::now() + Duration::from_millis(250));
-        self.is_hotkey_processing = false;
     }
 
     fn do_suspend_item(&mut self, item: &mut ProcItem) -> bool {
@@ -581,7 +718,9 @@ impl AppState {
             let mut s = self.shared.lock().unwrap();
             process::resume_all_processes_sync(&mut s.suspended, true);
         }
-        self.request_sample(false, false);
+        if !self.is_hidden {
+            self.request_sample(false, false);
+        }
         self.invalidate();
     }
 
@@ -598,9 +737,12 @@ impl AppState {
                     active,
                     for_hotkey,
                 } => {
-                    self.is_sampling = false;
+                    self.sample_in_flight = false;
+                    self.sample_started_at = None;
                     self.last_sample_time = Some(Instant::now());
-                    if for_hotkey {
+                    let run_hotkey = for_hotkey || self.pending_hotkey_sample;
+                    self.pending_hotkey_sample = false;
+                    if run_hotkey {
                         let mut active_filtered = active;
                         if let Some(mut target) = process::pick_top_active_target(&active_filtered, self.sort_col) {
                             let target_pid = target.pid;
@@ -620,7 +762,10 @@ impl AppState {
                         self.hotkey_cooldown_until = Some(Instant::now() + Duration::from_millis(250));
                         self.is_hotkey_processing = false;
                         self.invalidate();
-                        self.request_sample(false, false);
+                        // 托盘隐藏时不再重新拉起采样，避免把刚释放的缓存重新填满
+                        if !self.is_hidden {
+                            self.request_sample(false, false);
+                        }
                     } else {
                         self.display_list = process::build_display_list(
                             suspended,
@@ -631,11 +776,50 @@ impl AppState {
                         self.invalidate();
                     }
                 }
+                WorkerEvent::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    self.update_last_check = Some(Instant::now());
+                    match result {
+                        Ok(Some(info)) => {
+                            let first_time = self.update_notified_tag.as_deref() != Some(info.version.as_str());
+                            if first_time {
+                                self.update_notified_tag = Some(info.version.clone());
+                            }
+                            let msg = format!("发现新版本 {} · 点击前往下载", info.version);
+                            let url = info.url.clone();
+                            self.update_available = Some(info);
+                            self.show_toast(&msg, ToastKind::Update, Some(url), 8000);
+                            // 后台自动检查时额外发托盘气泡推送；手动检查已展示窗口内提示，避免重复打扰
+                            if first_time && !manual {
+                                self.show_balloon(
+                                    &format!("发现新版本 {}", self.update_available.as_ref().map(|u| u.version.as_str()).unwrap_or("")),
+                                    "点击此处或托盘右键菜单前往 GitHub 下载",
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            self.update_available = None;
+                            if manual {
+                                self.show_toast(
+                                    &format!("当前已是最新版本 v{}", APP_VERSION),
+                                    ToastKind::Success,
+                                    None,
+                                    4000,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            if manual {
+                                self.show_toast("检查更新失败，请检查网络后重试", ToastKind::Error, None, 4500);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    fn handle_click(&mut self, id: HitId) {
+    fn handle_click(&mut self, id: HitId) -> PostAction {
         match id {
             HitId::TaskView => win32::open_task_view(),
             HitId::ResumeAll => self.resume_all_manual(),
@@ -650,22 +834,9 @@ impl AppState {
             }
             HitId::TopMost => {
                 self.top_most = !self.top_most;
-                unsafe {
-                    win32::SetWindowPos(
-                        self.hwnd,
-                        if self.top_most {
-                            win32::HWND_TOPMOST
-                        } else {
-                            win32::HWND_NOTOPMOST
-                        },
-                        0,
-                        0,
-                        0,
-                        0,
-                        win32::SWP_NOMOVE | win32::SWP_NOSIZE | win32::SWP_NOACTIVATE,
-                    );
-                }
                 self.invalidate();
+                // SetWindowPos 可能同步派发消息，交由 wnd_proc 在释放状态借用后执行
+                return PostAction::SetTopMost(self.top_most);
             }
             HitId::HeaderName => self.on_header_click(SortColumn::Name),
             HitId::HeaderGpu => self.on_header_click(SortColumn::Gpu),
@@ -678,10 +849,18 @@ impl AppState {
                         let mut target = item;
                         self.do_suspend_item(&mut target);
                     }
-                    self.request_sample(false, false);
+                    if !self.is_hidden {
+                        self.request_sample(false, false);
+                    }
+                }
+            }
+            HitId::Toast => {
+                if let Some(url) = self.toast_url.clone() {
+                    win32::open_url(&url);
                 }
             }
         }
+        PostAction::None
     }
 
     fn on_header_click(&mut self, col: SortColumn) {
@@ -757,45 +936,6 @@ impl AppState {
         }
         self.invalidate();
         true
-    }
-
-    fn show_tray_menu(&mut self) {
-        unsafe {
-            let menu = win32::CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let s_show = win32::to_wide("显示主窗口");
-            let s_auto = win32::to_wide("开机自启动");
-            let s_resume = win32::to_wide("全部恢复运行（手动）");
-            let s_exit = win32::to_wide("彻底退出程序");
-
-            let auto_flags = if config::is_auto_start_enabled() {
-                win32::MF_STRING | win32::MF_CHECKED
-            } else {
-                win32::MF_STRING
-            };
-
-            win32::AppendMenuW(menu, win32::MF_STRING, MENU_SHOW, s_show.as_ptr());
-            win32::AppendMenuW(menu, auto_flags, MENU_AUTOSTART, s_auto.as_ptr());
-            win32::AppendMenuW(menu, win32::MF_STRING, MENU_RESUME_ALL, s_resume.as_ptr());
-            win32::AppendMenuW(menu, win32::MF_SEPARATOR, 0, std::ptr::null());
-            win32::AppendMenuW(menu, win32::MF_STRING, MENU_EXIT, s_exit.as_ptr());
-
-            let mut pt = POINT::default();
-            win32::GetCursorPos(&mut pt);
-            win32::SetForegroundWindow(self.hwnd);
-            win32::TrackPopupMenu(
-                menu,
-                win32::TPM_RIGHTBUTTON | win32::TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                std::ptr::null(),
-            );
-            win32::DestroyMenu(menu);
-        }
     }
 
     fn ensure_backdrop(&mut self, w: i32, h: i32) {
@@ -963,9 +1103,28 @@ impl AppState {
                 enabled,
             });
         }
+
+        // 底部悬浮提示条（toast）：手动检查更新、发现更新等操作的结果反馈
+        self.toast_rect = if self.toast_is_active() {
+            let tw = (w - 64.0).clamp(260.0, 540.0);
+            RectF {
+                x: (w - tw) / 2.0,
+                y: h - 68.0,
+                width: tw,
+                height: 46.0,
+            }
+        } else {
+            RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        };
     }
 
     fn hit_test(&self, px: f32, py: f32) -> Option<HitId> {
+        if self.toast_is_active() {
+            let r = self.toast_rect;
+            if px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height {
+                return Some(HitId::Toast);
+            }
+        }
         for hr in &self.hit_rects {
             if hr.enabled
                 && px >= hr.rect.x
@@ -1061,6 +1220,11 @@ impl AppState {
                     }
                 }
 
+                // 悬浮提示条画在最上层（不参与命中区域表，由 hit_test 单独处理）
+                if self.toast_is_active() {
+                    self.paint_toast(g);
+                }
+
                 win32::GdipDeleteGraphics(g);
             }
 
@@ -1071,6 +1235,36 @@ impl AppState {
                 win32::GdipDeleteGraphics(screen_g);
             }
         }
+    }
+
+    unsafe fn paint_toast(&self, g: *mut GpGraphics) {
+        let rect = self.toast_rect;
+        if rect.width <= 1.0 || rect.height <= 1.0 {
+            return;
+        }
+        let hovered = self.hovered == Some(HitId::Toast);
+        let (ft, fb, et, eb, text_color, shadow) = match self.toast_kind {
+            ToastKind::Update => {
+                if hovered {
+                    (UiTheme::PRIMARY_TOP_HOVER, UiTheme::PRIMARY_BOTTOM_HOVER, UiTheme::SOLID_EDGE_TOP_HOVER, UiTheme::SOLID_EDGE_BOTTOM_HOVER, UiTheme::WHITE, true)
+                } else {
+                    (UiTheme::PRIMARY_TOP, UiTheme::PRIMARY_BOTTOM, UiTheme::SOLID_EDGE_TOP, UiTheme::SOLID_EDGE_BOTTOM, UiTheme::WHITE, true)
+                }
+            }
+            ToastKind::Success => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::FRESH_TOP, UiTheme::FRESH_BOTTOM, UiTheme::WHITE, false),
+            ToastKind::Error => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::WARM_TOP, UiTheme::WARM_BOTTOM, UiTheme::WHITE, false),
+            ToastKind::Info => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::EDGE_TOP_HOVER, UiTheme::EDGE_BOTTOM_HOVER, UiTheme::TEXT_PRIMARY, false),
+        };
+        theme::draw_rounded_card(g, rect, 999.0, ft, fb, et, eb, true);
+        theme::draw_text_fmt(
+            g,
+            &self.toast_text,
+            self.fonts.btn,
+            self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+            rect,
+            text_color,
+            shadow,
+        );
     }
 
     unsafe fn with_scale<F: FnOnce(&mut *mut GpGraphics)>(&self, g: *mut GpGraphics, rect: RectF, scale: f32, f: F) {
@@ -1431,6 +1625,9 @@ impl AppState {
                     }
                 });
             }
+            HitId::Toast => {
+                // Toast 在 paint() 中统一悬浮绘制
+            }
         }
     }
 }
@@ -1448,6 +1645,113 @@ impl Drop for AppState {
     }
 }
 
+/// 显示主窗口并恢复托盘状态。先执行可能重入窗口过程的 Win32 调用，再短借用 AppState。
+unsafe fn restore_from_tray(ptr: *mut AppState, hwnd: HWND) {
+    win32::ShowWindow(hwnd, win32::SW_SHOWNORMAL);
+    win32::ShowWindow(hwnd, win32::SW_RESTORE);
+    win32::SetForegroundWindow(hwnd);
+    let s = &mut *ptr;
+    win32::SetTimer(hwnd, TIMER_REFRESH_ID, 2500, 0);
+    s.is_hidden = false;
+    s.invalidate();
+    s.request_sample(false, false);
+}
+
+/// 在释放 AppState 借用之后执行可能同步派发窗口消息的动作
+unsafe fn apply_post_action(ptr: *mut AppState, hwnd: HWND, action: PostAction) {
+    match action {
+        PostAction::None => {}
+        PostAction::SetTopMost(on) => {
+            win32::SetWindowPos(
+                hwnd,
+                if on {
+                    win32::HWND_TOPMOST
+                } else {
+                    win32::HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                win32::SWP_NOMOVE | win32::SWP_NOSIZE | win32::SWP_NOACTIVATE,
+            );
+            let s = &mut *ptr;
+            s.invalidate();
+        }
+    }
+}
+
+unsafe fn perform_click(ptr: *mut AppState, hwnd: HWND, id: HitId) {
+    let action = {
+        let s = &mut *ptr;
+        s.handle_click(id)
+    };
+    apply_post_action(ptr, hwnd, action);
+}
+
+unsafe fn open_update_url(ptr: *mut AppState) {
+    let url = {
+        let s = &mut *ptr;
+        s.update_available.as_ref().map(|u| u.url.clone())
+    };
+    if let Some(u) = url {
+        win32::open_url(&u);
+    }
+}
+
+/// 托盘右键菜单：整个 TrackPopupMenu 期间不持有 AppState 借用，菜单命令重入窗口过程时状态可安全访问
+unsafe fn show_tray_menu(ptr: *mut AppState, hwnd: HWND) {
+    let (update_text, auto_enabled) = {
+        let s = &mut *ptr;
+        (
+            s.update_available
+                .as_ref()
+                .map(|u| format!("发现新版本 {} · 前往下载", u.version)),
+            config::is_auto_start_enabled(),
+        )
+    };
+    let menu = win32::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let s_show = win32::to_wide("显示主窗口");
+    let s_auto = win32::to_wide("开机自启动");
+    let s_resume = win32::to_wide("全部恢复运行（手动）");
+    let s_exit = win32::to_wide("彻底退出程序");
+    let s_check = win32::to_wide("检查更新");
+    let s_update = update_text.as_ref().map(|t| win32::to_wide(t));
+
+    let auto_flags = if auto_enabled {
+        win32::MF_STRING | win32::MF_CHECKED
+    } else {
+        win32::MF_STRING
+    };
+
+    win32::AppendMenuW(menu, win32::MF_STRING, MENU_SHOW, s_show.as_ptr());
+    win32::AppendMenuW(menu, auto_flags, MENU_AUTOSTART, s_auto.as_ptr());
+    if let Some(ref su) = s_update {
+        win32::AppendMenuW(menu, win32::MF_STRING, MENU_UPDATE_OPEN, su.as_ptr());
+    }
+    win32::AppendMenuW(menu, win32::MF_STRING, MENU_UPDATE_CHECK, s_check.as_ptr());
+    win32::AppendMenuW(menu, win32::MF_STRING, MENU_RESUME_ALL, s_resume.as_ptr());
+    win32::AppendMenuW(menu, win32::MF_SEPARATOR, 0, std::ptr::null());
+    win32::AppendMenuW(menu, win32::MF_STRING, MENU_EXIT, s_exit.as_ptr());
+
+    let mut pt = POINT::default();
+    win32::GetCursorPos(&mut pt);
+    win32::SetForegroundWindow(hwnd);
+    win32::TrackPopupMenu(
+        menu,
+        win32::TPM_RIGHTBUTTON | win32::TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    win32::DestroyMenu(menu);
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = win32::GetWindowLongPtrW(hwnd, win32::GWLP_USERDATA) as *mut AppState;
     if msg == win32::WM_CREATE {
@@ -1456,10 +1760,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     if ptr.is_null() {
         return win32::DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *ptr;
 
-    if state.wm_show_self != 0 && msg == state.wm_show_self {
-        state.restore_from_tray();
+    // 重入安全约定：任何可能同步回调本窗口过程（ShowWindow / SetCapture / ReleaseCapture /
+    // TrackPopupMenu / DestroyWindow / SetWindowPos 等）的 Win32 调用，都必须在没有持有
+    // `&mut AppState` 的时候执行；状态借用只存在于每个消息分支的短作用域内。
+    let show_self = {
+        let s = &mut *ptr;
+        s.wm_show_self != 0 && msg == s.wm_show_self
+    };
+    if show_self {
+        restore_from_tray(ptr, hwnd);
         return 0;
     }
 
@@ -1468,7 +1778,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         win32::WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = win32::BeginPaint(hwnd, &mut ps);
-            state.paint(hdc);
+            {
+                let s = &mut *ptr;
+                s.paint(hdc);
+            }
             win32::EndPaint(hwnd, &ps);
             0
         }
@@ -1479,83 +1792,145 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         win32::WM_SIZE => {
+            let s = &mut *ptr;
             if wparam == win32::SIZE_MINIMIZED {
-                state.was_minimized = true;
+                s.was_minimized = true;
                 win32::KillTimer(hwnd, TIMER_REFRESH_ID);
-            } else if !state.is_hidden {
-                let just_restored = state.was_minimized;
-                state.was_minimized = false;
+            } else if !s.is_hidden {
+                let just_restored = s.was_minimized;
+                s.was_minimized = false;
                 win32::SetTimer(hwnd, TIMER_REFRESH_ID, 2500, 0);
                 if just_restored {
-                    state.request_sample(false, false);
+                    s.request_sample(false, false);
                 }
-                state.invalidate();
+                s.invalidate();
             }
             0
         }
         win32::WM_ACTIVATE => {
-            if (wparam & 0xFFFF) == win32::WA_INACTIVE && state.is_recording_hotkey {
-                state.cancel_hotkey_recording();
+            if (wparam & 0xFFFF) == win32::WA_INACTIVE {
+                let s = &mut *ptr;
+                if s.is_recording_hotkey {
+                    s.cancel_hotkey_recording();
+                }
             }
             0
         }
         win32::WM_TIMER => {
             if wparam == TIMER_REFRESH_ID {
-                if !state.is_hidden && win32::IsIconic(hwnd) == 0 && !state.is_hotkey_processing {
-                    state.request_sample(false, false);
+                let s = &mut *ptr;
+                s.reap_stale_sample();
+                if !s.is_hidden && win32::IsIconic(hwnd) == 0 && !s.is_hotkey_processing {
+                    s.request_sample(false, false);
                 }
             } else if wparam == TIMER_ANIM_ID {
-                state.step_anims();
+                let s = &mut *ptr;
+                s.step_anims();
+            } else if wparam == TIMER_UPDATE_ID {
+                let due = {
+                    let s = &mut *ptr;
+                    !s.update_checking
+                        && s.update_last_check
+                            .map(|t| t.elapsed() >= Duration::from_millis(UPDATE_INTERVAL_MS as u64))
+                            .unwrap_or(true)
+                };
+                if due {
+                    let s = &mut *ptr;
+                    s.request_update_check(false);
+                }
+            } else if wparam == TIMER_TOAST_ID {
+                let expired = {
+                    let s = &mut *ptr;
+                    let exp = s
+                        .toast_until
+                        .map(|t| Instant::now() >= t)
+                        .unwrap_or(true);
+                    if exp {
+                        s.toast_text.clear();
+                        s.toast_url = None;
+                        s.toast_until = None;
+                        s.toast_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+                        if s.hovered == Some(HitId::Toast) {
+                            s.hovered = None;
+                        }
+                        s.invalidate();
+                    }
+                    exp
+                };
+                if expired {
+                    win32::KillTimer(hwnd, TIMER_TOAST_ID);
+                }
             }
             0
         }
         win32::WM_SAMPLE_DONE => {
-            state.on_worker_events();
+            let s = &mut *ptr;
+            s.on_worker_events();
             0
         }
         win32::WM_HOTKEY => {
             if (wparam as i32) == HOTKEY_ID {
-                state.handle_hotkey_freeze();
+                let s = &mut *ptr;
+                s.handle_hotkey_freeze();
             }
             0
         }
         win32::WM_KEYDOWN | win32::WM_SYSKEYDOWN => {
             let vk = wparam as u32;
-            if state.handle_hotkey_key(vk) {
+            let mut click_to_run: Option<HitId> = None;
+            let handled = {
+                let s = &mut *ptr;
+                if s.handle_hotkey_key(vk) {
+                    true
+                } else if msg == win32::WM_KEYDOWN && !s.is_recording_hotkey {
+                    if vk == win32::VK_TAB {
+                        let shift = win32::GetKeyState(win32::VK_SHIFT as i32) < 0;
+                        let enabled_ids: Vec<HitId> = s
+                            .hit_rects
+                            .iter()
+                            .filter(|hr| hr.enabled)
+                            .map(|hr| hr.id)
+                            .collect();
+                        if !enabled_ids.is_empty() {
+                            let next_idx = match s.focused.and_then(|f| enabled_ids.iter().position(|&id| id == f)) {
+                                Some(idx) if shift => (idx + enabled_ids.len() - 1) % enabled_ids.len(),
+                                Some(idx) => (idx + 1) % enabled_ids.len(),
+                                None if shift => enabled_ids.len() - 1,
+                                None => 0,
+                            };
+                            s.focused = Some(enabled_ids[next_idx]);
+                            s.invalidate();
+                        }
+                        true
+                    } else if vk == win32::VK_SPACE || vk == win32::VK_RETURN {
+                        match s.focused {
+                            Some(f) => {
+                                click_to_run = Some(f);
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if let Some(id) = click_to_run {
+                perform_click(ptr, hwnd, id);
                 return 0;
             }
-            if msg == win32::WM_KEYDOWN && !state.is_recording_hotkey {
-                if vk == win32::VK_TAB {
-                    let shift = win32::GetKeyState(win32::VK_SHIFT as i32) < 0;
-                    let enabled_ids: Vec<HitId> = state
-                        .hit_rects
-                        .iter()
-                        .filter(|hr| hr.enabled)
-                        .map(|hr| hr.id)
-                        .collect();
-                    if !enabled_ids.is_empty() {
-                        let next_idx = match state.focused.and_then(|f| enabled_ids.iter().position(|&id| id == f)) {
-                            Some(idx) if shift => (idx + enabled_ids.len() - 1) % enabled_ids.len(),
-                            Some(idx) => (idx + 1) % enabled_ids.len(),
-                            None if shift => enabled_ids.len() - 1,
-                            None => 0,
-                        };
-                        state.focused = Some(enabled_ids[next_idx]);
-                        state.invalidate();
-                    }
-                    return 0;
-                }
-                if vk == win32::VK_SPACE || vk == win32::VK_RETURN {
-                    if let Some(f) = state.focused {
-                        state.handle_click(f);
-                        return 0;
-                    }
-                }
+            if handled {
+                return 0;
             }
             win32::DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         win32::WM_MOUSEMOVE => {
-            if !state.tracking_mouse {
+            let x = win32::loword_i16(lparam) as f32;
+            let y = win32::hiword_i16(lparam) as f32;
+            let s = &mut *ptr;
+            if !s.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dw_flags: win32::TME_LEAVE,
@@ -1563,87 +1938,137 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     dw_hover_time: 0,
                 };
                 win32::TrackMouseEvent(&mut tme);
-                state.tracking_mouse = true;
+                s.tracking_mouse = true;
             }
-            let x = win32::loword_i16(lparam) as f32;
-            let y = win32::hiword_i16(lparam) as f32;
-            let hit = state.hit_test(x, y);
-            if hit != state.hovered {
-                state.hovered = hit;
-                state.invalidate();
+            let hit = s.hit_test(x, y);
+            if hit != s.hovered {
+                s.hovered = hit;
+                s.invalidate();
             }
-            win32::SetCursor(if hit.is_some() {
-                state.hand_cursor
+            let hand = match hit {
+                Some(HitId::Toast) => s.toast_url.is_some(),
+                Some(_) => true,
+                None => false,
+            };
+            win32::SetCursor(if hand {
+                s.hand_cursor
             } else {
-                state.arrow_cursor
+                s.arrow_cursor
             });
             0
         }
         win32::WM_MOUSELEAVE => {
-            state.tracking_mouse = false;
-            if let Some(p) = state.pressed.take() {
-                state.set_anim_release(p);
+            let s = &mut *ptr;
+            s.tracking_mouse = false;
+            if let Some(p) = s.pressed.take() {
+                s.set_anim_release(p);
             }
-            if state.hovered.take().is_some() {
-                state.invalidate();
+            if s.hovered.take().is_some() {
+                s.invalidate();
             }
             0
         }
         win32::WM_LBUTTONDOWN => {
             let x = win32::loword_i16(lparam) as f32;
             let y = win32::hiword_i16(lparam) as f32;
-            if let Some(hit) = state.hit_test(x, y) {
-                state.focused = Some(hit);
-                state.pressed = Some(hit);
-                state.set_anim_press(hit);
+            let need_capture = {
+                let s = &mut *ptr;
+                if let Some(hit) = s.hit_test(x, y) {
+                    s.focused = Some(hit);
+                    s.pressed = Some(hit);
+                    s.set_anim_press(hit);
+                    s.invalidate();
+                    true
+                } else {
+                    if s.focused.take().is_some() {
+                        s.invalidate();
+                    }
+                    false
+                }
+            };
+            if need_capture {
+                // SetCapture 可能同步派发 WM_CAPTURECHANGED，此时不持有 AppState 借用
                 win32::SetCapture(hwnd);
-                state.invalidate();
-            } else if state.focused.take().is_some() {
-                state.invalidate();
             }
             0
         }
         win32::WM_LBUTTONUP => {
             let x = win32::loword_i16(lparam) as f32;
             let y = win32::hiword_i16(lparam) as f32;
-            let hit = state.hit_test(x, y);
-            if let Some(p) = state.pressed.take() {
-                win32::ReleaseCapture();
-                state.set_anim_release(p);
-                if hit == Some(p) {
-                    state.handle_click(p);
+            let mut clicked: Option<HitId> = None;
+            let had_pressed = {
+                let s = &mut *ptr;
+                let hit = s.hit_test(x, y);
+                if let Some(p) = s.pressed.take() {
+                    s.set_anim_release(p);
+                    if hit == Some(p) {
+                        clicked = Some(p);
+                    }
+                    s.invalidate();
+                    true
+                } else {
+                    false
                 }
-                state.invalidate();
+            };
+            if had_pressed {
+                // ReleaseCapture 会同步派发 WM_CAPTURECHANGED，此时不持有 AppState 借用
+                win32::ReleaseCapture();
+            }
+            if let Some(id) = clicked {
+                perform_click(ptr, hwnd, id);
             }
             0
         }
         win32::WM_CAPTURECHANGED => {
-            if let Some(p) = state.pressed.take() {
-                state.set_anim_release(p);
-                state.invalidate();
+            let s = &mut *ptr;
+            if let Some(p) = s.pressed.take() {
+                s.set_anim_release(p);
+                s.invalidate();
             }
             0
         }
         win32::WM_TRAYICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == win32::WM_LBUTTONUP || ev == win32::WM_LBUTTONDBLCLK {
-                state.restore_from_tray();
+                restore_from_tray(ptr, hwnd);
             } else if ev == win32::WM_RBUTTONUP {
-                state.show_tray_menu();
+                show_tray_menu(ptr, hwnd);
+            } else if ev == win32::NIN_BALLOONUSERCLICK {
+                open_update_url(ptr);
             }
             0
         }
         win32::WM_COMMAND => {
             let id = wparam & 0xFFFF;
             match id {
-                MENU_SHOW => state.restore_from_tray(),
+                MENU_SHOW => restore_from_tray(ptr, hwnd),
                 MENU_AUTOSTART => {
                     let enabled = config::is_auto_start_enabled();
                     let _ = config::set_auto_start(!enabled);
                 }
-                MENU_RESUME_ALL => state.resume_all_manual(),
+                MENU_UPDATE_OPEN => open_update_url(ptr),
+                MENU_UPDATE_CHECK => {
+                    // 手动检查更新：若窗口藏在托盘则先恢复到前台，确保结果提示条一定能被看到
+                    let hidden = {
+                        let s = &mut *ptr;
+                        s.is_hidden
+                    };
+                    if hidden {
+                        restore_from_tray(ptr, hwnd);
+                    }
+                    let s = &mut *ptr;
+                    s.request_update_check(true);
+                }
+                MENU_RESUME_ALL => {
+                    let s = &mut *ptr;
+                    s.resume_all_manual();
+                }
                 MENU_EXIT => {
-                    state.is_real_exit = true;
+                    {
+                        let s = &mut *ptr;
+                        s.is_real_exit = true;
+                        s.resume_all_sync();
+                    }
                     win32::DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -1651,25 +2076,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         win32::WM_CLOSE => {
-            if !state.is_real_exit {
-                state.enter_sleep_mode();
+            let real_exit = {
+                let s = &mut *ptr;
+                s.is_real_exit
+            };
+            if !real_exit {
+                {
+                    let s = &mut *ptr;
+                    s.prepare_sleep_mode();
+                }
+                win32::ShowWindow(hwnd, win32::SW_HIDE);
                 return 0;
             }
-            state.resume_all_sync();
+            {
+                let s = &mut *ptr;
+                s.resume_all_sync();
+            }
             win32::DestroyWindow(hwnd);
             0
         }
         win32::WM_QUERYENDSESSION => 1,
         win32::WM_ENDSESSION => {
             if wparam != 0 {
-                state.resume_all_sync();
+                let s = &mut *ptr;
+                s.resume_all_sync();
             }
             0
         }
         win32::WM_DESTROY => {
-            state.resume_all_sync();
-            state.unregister_hotkey();
-            state.remove_tray_icon();
+            {
+                let s = &mut *ptr;
+                s.resume_all_sync();
+                s.unregister_hotkey();
+                s.remove_tray_icon();
+            }
             win32::PostQuitMessage(0);
             0
         }
@@ -1691,7 +2131,7 @@ pub fn run(start_minimized: bool, wm_show_self: u32) {
         let h_inst = win32::GetModuleHandleW(std::ptr::null());
         let class_name = win32::to_wide("ROGProcessFreezerRustWnd");
         let title = win32::to_wide("ROG 掌机进程冻结助手");
-        let app_icon = win32::load_shell32_icon(27);
+        let app_icon = win32::load_app_icon();
 
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1747,6 +2187,9 @@ pub fn run(start_minimized: bool, wm_show_self: u32) {
             std::ptr::null_mut(),
         );
         if hwnd.is_null() {
+            if !app_icon.is_null() {
+                win32::DestroyIcon(app_icon);
+            }
             win32::GdiplusShutdown(gdiplus_token);
             return;
         }
@@ -1760,14 +2203,23 @@ pub fn run(start_minimized: bool, wm_show_self: u32) {
             let st = &mut *state_ptr;
             st.add_tray_icon();
             st.register_hotkey();
-            if st.start_minimized {
-                st.enter_sleep_mode();
-            } else {
-                win32::ShowWindow(hwnd, win32::SW_SHOWNORMAL);
-                win32::UpdateWindow(hwnd);
-                win32::SetTimer(hwnd, TIMER_REFRESH_ID, 2500, 0);
-                st.request_sample(false, false);
+            // 启动后静默检查一次 GitHub Releases 更新
+            st.request_update_check(false);
+        }
+        win32::SetTimer(hwnd, TIMER_UPDATE_ID, UPDATE_INTERVAL_MS, 0);
+
+        if start_minimized {
+            {
+                let st = &mut *state_ptr;
+                st.prepare_sleep_mode();
             }
+            win32::ShowWindow(hwnd, win32::SW_HIDE);
+        } else {
+            win32::ShowWindow(hwnd, win32::SW_SHOWNORMAL);
+            win32::UpdateWindow(hwnd);
+            win32::SetTimer(hwnd, TIMER_REFRESH_ID, 2500, 0);
+            let st = &mut *state_ptr;
+            st.request_sample(false, false);
         }
 
         let mut msg = MSG::default();
@@ -1778,6 +2230,9 @@ pub fn run(start_minimized: bool, wm_show_self: u32) {
 
         win32::SetWindowLongPtrW(hwnd, win32::GWLP_USERDATA, 0);
         drop(Box::from_raw(state_ptr));
+        if !app_icon.is_null() {
+            win32::DestroyIcon(app_icon);
+        }
         win32::GdiplusShutdown(gdiplus_token);
     }
 }

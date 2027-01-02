@@ -47,6 +47,7 @@ pub const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
 pub const HWND_TOPMOST: HWND = (-1isize) as HWND;
 pub const HWND_NOTOPMOST: HWND = (-2isize) as HWND;
 
+pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
 // Registry
@@ -161,10 +162,18 @@ pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 
 // Tray icon
 pub const NIM_ADD: u32 = 0x0000_0000;
+pub const NIM_MODIFY: u32 = 0x0000_0001;
 pub const NIM_DELETE: u32 = 0x0000_0002;
 pub const NIF_MESSAGE: u32 = 0x0000_0001;
 pub const NIF_ICON: u32 = 0x0000_0002;
 pub const NIF_TIP: u32 = 0x0000_0004;
+pub const NIF_INFO: u32 = 0x0000_0010;
+pub const NIIF_INFO: u32 = 0x0000_0001;
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+// Icon resource loading
+pub const IMAGE_ICON: u32 = 1;
+pub const LR_DEFAULTSIZE: u32 = 0x0000_0040;
 
 // Context menu
 pub const MF_STRING: u32 = 0x0000_0000;
@@ -553,6 +562,7 @@ extern "system" {
     pub fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> BOOL;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
+    pub fn LoadImageW(hInst: HINSTANCE, name: *const u16, type_: u32, cx: i32, cy: i32, fuLoad: u32) -> HANDLE;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
@@ -799,6 +809,152 @@ pub fn load_shell32_icon(icon_index: i32) -> HICON {
             return small;
         }
         LoadIconW(std::ptr::null_mut(), IDI_SHIELD)
+    }
+}
+
+/// 优先加载 exe 内嵌的图标资源（app.rc 中编号 1 的 ROG_ProcessFreezer-v3.ico），失败才回退 shell32 图标 27。
+/// 返回的 HICON 由调用方负责 DestroyIcon。
+pub fn load_app_icon() -> HICON {
+    unsafe {
+        let h_inst = GetModuleHandleW(std::ptr::null());
+        let h = LoadImageW(
+            h_inst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE,
+        );
+        if !h.is_null() {
+            return h as HICON;
+        }
+        load_shell32_icon(27)
+    }
+}
+
+pub fn open_url(url: &str) {
+    unsafe {
+        let op = to_wide("open");
+        let u = to_wide(url);
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            u.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+// WinINet：走系统代理/证书链，用于从 GitHub Releases 检查更新
+pub const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
+pub const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
+pub const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
+pub const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
+pub const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
+pub const INTERNET_OPTION_SEND_TIMEOUT: u32 = 3;
+pub const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 4;
+
+#[link(name = "wininet")]
+extern "system" {
+    pub fn InternetOpenW(
+        lpszAgent: *const u16,
+        dwAccessType: u32,
+        lpszProxy: *const u16,
+        lpszProxyBypass: *const u16,
+        dwFlags: u32,
+    ) -> HANDLE;
+    pub fn InternetOpenUrlW(
+        hInternet: HANDLE,
+        lpszUrl: *const u16,
+        lpszHeaders: *const u16,
+        dwHeadersLength: u32,
+        dwFlags: u32,
+        dwContext: usize,
+    ) -> HANDLE;
+    pub fn InternetReadFile(
+        hFile: HANDLE,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: u32,
+        lpdwNumberOfBytesRead: *mut u32,
+    ) -> BOOL;
+    pub fn InternetCloseHandle(hInternet: HANDLE) -> BOOL;
+    pub fn InternetSetOptionW(
+        hInternet: HANDLE,
+        dwOption: u32,
+        lpBuffer: *const c_void,
+        dwBufferLength: u32,
+    ) -> BOOL;
+}
+
+/// 简单 HTTPS GET（仅用于更新检查，限制 512KB 响应体）
+pub fn http_get(url: &str, user_agent: &str, accept: &str, timeout_ms: i32) -> Result<String, String> {
+    unsafe {
+        let agent = to_wide(user_agent);
+        let session = InternetOpenW(
+            agent.as_ptr(),
+            INTERNET_OPEN_TYPE_PRECONFIG,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("初始化网络失败".to_string());
+        }
+        let timeout = timeout_ms.max(1000);
+        for opt in [
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            INTERNET_OPTION_SEND_TIMEOUT,
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+        ] {
+            InternetSetOptionW(
+                session,
+                opt,
+                &timeout as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        let wurl = to_wide(url);
+        let headers = to_wide(&format!("Accept: {}\r\n", accept));
+        let req = InternetOpenUrlW(
+            session,
+            wurl.as_ptr(),
+            headers.as_ptr(),
+            (headers.len().saturating_sub(1)) as u32,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE,
+            0,
+        );
+        if req.is_null() {
+            InternetCloseHandle(session);
+            return Err("网络请求失败".to_string());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read: u32 = 0;
+            let ok = InternetReadFile(
+                req,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut read,
+            );
+            if ok == 0 {
+                InternetCloseHandle(req);
+                InternetCloseHandle(session);
+                return Err("读取响应失败".to_string());
+            }
+            if read == 0 {
+                break;
+            }
+            if out.len() + read as usize > 512 * 1024 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        InternetCloseHandle(req);
+        InternetCloseHandle(session);
+        String::from_utf8(out).map_err(|_| "响应不是有效的 UTF-8".to_string())
     }
 }
 

@@ -44,6 +44,7 @@ pub fn load_hotkey_config(path: &Path) -> HotkeyConfig {
     if lines.len() >= 3 {
         if let (Ok(mods), Ok(vk)) = (lines[0].parse::<u32>(), lines[1].parse::<u32>()) {
             if vk > 0 && vk <= 0xFF {
+                let mods = mods & (MOD_CONTROL | MOD_SHIFT | MOD_ALT);
                 let text = if lines[2].is_empty() {
                     default.text.clone()
                 } else {
@@ -58,7 +59,13 @@ pub fn load_hotkey_config(path: &Path) -> HotkeyConfig {
 
 pub fn save_hotkey_config(path: &Path, cfg: &HotkeyConfig) {
     let content = format!("{}\r\n{}\r\n{}", cfg.mods, cfg.vk, cfg.text);
-    let _ = fs::write(path, content.as_bytes());
+    // 先写临时文件再原子替换，避免断电/崩溃留下半截 hotkey.cfg
+    let tmp = path.with_extension("cfg.tmp");
+    if fs::write(&tmp, content.as_bytes()).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub fn format_hotkey_text(mods: u32, vk: u32) -> String {

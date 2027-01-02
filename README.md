@@ -86,10 +86,11 @@
 - **零外部依赖**：不使用任何第三方或系统包装 Crate，只用标准库 `extern "system"` 直接调用 Win32 / ntdll / GDI+ / PDH / Advapi32 / Shell32，`cargo build --release` 即可离线编译。
 - **不与游戏争抢 GPU**：无 Direct3D / OpenGL / Vulkan 渲染，纯 GDI+ 位图绘制。
 - **原生 PDH 批量查询**：使用 `\GPU Engine(*)\Utilization Percentage` 一次查询所有实例，比逐实例查询开销更低。
-- **极低静态占用**：`opt-level = "z"`、`lto = true`、`strip = true`，exe 约 390 KB；CPU 占用采样使用 `NtQuerySystemInformation(5)` 系统调用批量获取，GPU 实例名在 UTF-16 缓冲区内直接匹配；2.5 秒刷新靠 `sleep` 调度，后台时停止界面重绘并关闭 PDH 查询句柄。
+- **极低静态占用**：`opt-level = "z"`、`lto = true`、`strip = true`，exe 约 400 KB；CPU 占用采样使用 `NtQuerySystemInformation(5)` 系统调用批量获取，GPU 实例名在 UTF-16 缓冲区内直接匹配；2.5 秒刷新靠 `sleep` 调度，后台时停止界面重绘并关闭 PDH 查询句柄。
 - **统一图标**：`app.rc` + `build.rs` 在构建时调用 Windows SDK 的 `rc.exe` 把 `ROG_ProcessFreezer-v3.ico` 嵌入 exe；窗口与托盘图标也使用同一图标。
 - **更完整的窗口管理**：冻结前同时枚举顶层窗口与线程窗口，恢复时统一还原。
 - **交互细节**：热键防抖、键盘焦点环、鼠标捕获回弹、最小化恢复立即刷新、精准的关机/注销恢复时机。
+- **检查更新**：启动时及每 6 小时从 GitHub Releases 检查新版本（API 失败自动回退解析 release 页面）；发现更新时窗口底部弹出可点击胶囊提示条并推送托盘通知；托盘右键「检查更新」会拉回窗口显示“正在检查 / 已是最新 / 发现新版本 / 检查失败”的结果。
 - **与旧版 C# 数据兼容**：热键配置 `hotkey.cfg` 格式一致，可平滑迁移。
 
 ---
@@ -138,6 +139,7 @@ Rust重构版/                    Rust 重构版（当前主版本）
   ├─ src/win32.rs             Win32 / ntdll / GDI+ / PDH / Advapi32 原生 FFI
   ├─ src/config.rs            热键配置、HKCU 开机自启动、提权辅助
   ├─ src/main.rs              入口：UAC 提权、单实例、唤起已有窗口
+  ├─ src/update.rs            更新检查：GitHub Release 获取、版本比较
   ├─ app.rc / build.rs        图标资源与嵌入脚本
   ├─ build.ps1                一键构建脚本（输出 ROG_ProcessFreezer-rs.exe）
   ├─ ROG_ProcessFreezer-rs.exe 编译好的 Rust 可执行文件

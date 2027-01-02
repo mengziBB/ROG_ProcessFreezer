@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod process;
 mod theme;
+mod update;
 mod win32;
 
 use std::env;
@@ -50,7 +51,12 @@ fn main() {
 
     let mutex_name = win32::to_wide("ROG_ProcessFreezer_SingleInstance_Mutex");
     let mutex = unsafe { win32::CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
-    let already_exists = unsafe { win32::GetLastError() == win32::ERROR_ALREADY_EXISTS };
+    let last_error = unsafe { win32::GetLastError() };
+    // ERROR_ALREADY_EXISTS：同名互斥量已存在（同权限级）；
+    // ERROR_ACCESS_DENIED 且句柄为空：对象已存在但由更高权限/其它完整性级别的实例创建，同样视为已有实例，
+    // 不能当作“首个实例”继续启动，否则会绕过单实例保护产生第二个托盘图标。
+    let already_exists = last_error == win32::ERROR_ALREADY_EXISTS
+        || (mutex.is_null() && last_error == win32::ERROR_ACCESS_DENIED);
 
     if already_exists {
         if wm_show_self != 0 {

@@ -3,7 +3,7 @@ use crate::win32::{
     PDH_HQUERY, PDH_MORE_DATA, PROCESS_SUSPEND_RESUME, STATUS_INFO_LENGTH_MISMATCH, SW_RESTORE,
     SW_SHOWMINIMIZED, SYSTEM_PROCESS_INFORMATION, SystemProcessInfoHead,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const MAX_DISPLAY_ROWS: usize = 5;
@@ -18,6 +18,7 @@ pub enum SortColumn {
 #[derive(Clone, Debug)]
 pub struct ProcItem {
     pub pid: u32,
+    pub create_time: i64,
     pub name: String,
     pub title: String,
     pub cpu: f64,
@@ -118,7 +119,9 @@ pub fn is_whitelisted(name: &str) -> bool {
 
 #[inline]
 fn strip_exe_suffix(name: &str) -> String {
-    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    // 先按字节判断 ASCII 后缀，确认命中后 len-4 必然是字符边界，避免非 ASCII 名称切片 panic
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         name[..name.len() - 4].to_string()
     } else {
         name.to_string()
@@ -319,6 +322,7 @@ pub fn collect_visible_windows() -> HashMap<u32, Vec<(isize, String)>> {
 
 struct RawProcSnapshot {
     pid: u32,
+    create_time: i64,
     name: String,
     cpu_100ns: u64,
 }
@@ -329,7 +333,7 @@ pub struct ProcessMonitor {
     sys_info_buf: Vec<u64>,
     last_cpu_times: HashMap<u32, u64>,
     cur_cpu_buf: HashMap<u32, u64>,
-    alive_buf: HashSet<u32>,
+    alive_create_buf: HashMap<u32, i64>,
     gpu_buf: HashMap<u32, f64>,
     last_sample_time: Option<Instant>,
     gpu_sampler: PdhGpuSampler,
@@ -347,7 +351,7 @@ impl ProcessMonitor {
             sys_info_buf: Vec::new(),
             last_cpu_times: HashMap::new(),
             cur_cpu_buf: HashMap::new(),
-            alive_buf: HashSet::new(),
+            alive_create_buf: HashMap::new(),
             gpu_buf: HashMap::new(),
             last_sample_time: None,
             gpu_sampler: PdhGpuSampler::new(),
@@ -359,7 +363,7 @@ impl ProcessMonitor {
         self.sys_info_buf = Vec::new();
         self.last_cpu_times = HashMap::new();
         self.cur_cpu_buf = HashMap::new();
-        self.alive_buf = HashSet::new();
+        self.alive_create_buf = HashMap::new();
         self.gpu_buf = HashMap::new();
         self.last_sample_time = None;
     }
@@ -400,22 +404,19 @@ impl ProcessMonitor {
             }
 
             let base = self.sys_info_buf.as_ptr() as *const u8;
+            let base_addr = base as usize;
             let mut offset: usize = 0;
+            let head_size = std::mem::size_of::<SystemProcessInfoHead>();
             let total_bytes = self.sys_info_buf.len() * 8;
-            while offset + std::mem::size_of::<SystemProcessInfoHead>() <= total_bytes {
+            while offset + head_size <= total_bytes {
                 let head = &*(base.add(offset) as *const SystemProcessInfoHead);
                 let pid = head.unique_process_id as u32;
                 let cpu_100ns = (head.kernel_time.max(0) as u64)
                     .saturating_add(head.user_time.max(0) as u64);
-                let name = if !head.image_name.buffer.is_null() && head.image_name.length > 0 {
-                    let len_u16 = (head.image_name.length as usize) / 2;
-                    let slice = std::slice::from_raw_parts(head.image_name.buffer, len_u16);
-                    strip_exe_suffix(&String::from_utf16_lossy(slice))
-                } else {
-                    String::new()
-                };
+                let name = read_image_name(head, base_addr, total_bytes);
                 out.push(RawProcSnapshot {
                     pid,
+                    create_time: head.create_time,
                     name,
                     cpu_100ns,
                 });
@@ -423,7 +424,15 @@ impl ProcessMonitor {
                 if head.next_entry_offset == 0 {
                     break;
                 }
-                offset += head.next_entry_offset as usize;
+                let step = head.next_entry_offset as usize;
+                // 防御异常内核数据：步长必须至少覆盖节点头且不得越界或回退
+                if step < head_size {
+                    break;
+                }
+                match offset.checked_add(step) {
+                    Some(next) if next <= total_bytes => offset = next,
+                    _ => break,
+                }
             }
         }
         out
@@ -471,11 +480,11 @@ impl ProcessMonitor {
 
         let win_map = collect_visible_windows();
         self.cur_cpu_buf.clear();
-        self.alive_buf.clear();
+        self.alive_create_buf.clear();
         let mut active_list: Vec<ProcItem> = Vec::with_capacity(all_procs.len() / 2);
 
         for p in all_procs {
-            self.alive_buf.insert(p.pid);
+            self.alive_create_buf.insert(p.pid, p.create_time);
             if p.pid <= 4
                 || p.pid == self.self_pid
                 || p.name.is_empty()
@@ -514,6 +523,7 @@ impl ProcessMonitor {
 
             active_list.push(ProcItem {
                 pid: p.pid,
+                create_time: p.create_time,
                 name: p.name,
                 title,
                 cpu: (cpu_pct * 10.0).round() / 10.0,
@@ -527,7 +537,14 @@ impl ProcessMonitor {
         std::mem::swap(&mut self.last_cpu_times, &mut self.cur_cpu_buf);
         self.last_sample_time = Some(sample_end);
 
-        suspended_map.retain(|pid, _| self.alive_buf.contains(pid));
+        // 已冻结进程必须仍存活且创建时间一致（防止 PID 被系统复用后误操作新进程）
+        let alive_create = &self.alive_create_buf;
+        suspended_map.retain(|pid, item| {
+            alive_create
+                .get(pid)
+                .map(|&ct| ct == item.create_time)
+                .unwrap_or(false)
+        });
         let suspended_list: Vec<ProcItem> = suspended_map.values().cloned().collect();
 
         SampleResult {
@@ -662,6 +679,89 @@ pub fn get_process_windows(pid: u32) -> Vec<isize> {
     ctx.windows
 }
 
+/// 读取并校验 SystemProcessInformation 中的映像名，任何越界/非对齐字段均安全忽略
+fn read_image_name(head: &SystemProcessInfoHead, base_addr: usize, total_bytes: usize) -> String {
+    let byte_len = head.image_name.length as usize;
+    if byte_len == 0 || byte_len % 2 != 0 {
+        return String::new();
+    }
+    let buf_addr = head.image_name.buffer as usize;
+    if buf_addr == 0 || buf_addr % 2 != 0 || buf_addr < base_addr {
+        return String::new();
+    }
+    let end = match buf_addr.checked_add(byte_len) {
+        Some(e) => e,
+        None => return String::new(),
+    };
+    if end > base_addr.saturating_add(total_bytes) {
+        return String::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(buf_addr as *const u16, byte_len / 2) };
+    strip_exe_suffix(&String::from_utf16_lossy(slice))
+}
+
+/// 重新查询指定 PID 当前的创建时间（与采样同源，口径一致）
+fn query_process_create_time(pid: u32) -> Option<i64> {
+    unsafe {
+        let mut buf: Vec<u64> = vec![0; 32 * 1024];
+        loop {
+            let byte_len = (buf.len() * 8) as u32;
+            let mut ret_len: u32 = 0;
+            let status = win32::NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                byte_len,
+                &mut ret_len,
+            );
+            if status == 0 {
+                break;
+            }
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let target = (ret_len as usize).max(byte_len as usize * 2) + 65_536;
+                if target > 16 * 1024 * 1024 {
+                    return None;
+                }
+                buf.resize((target + 7) / 8, 0);
+            } else {
+                return None;
+            }
+        }
+        let base = buf.as_ptr() as *const u8;
+        let total = buf.len() * 8;
+        let head_size = std::mem::size_of::<SystemProcessInfoHead>();
+        let mut offset: usize = 0;
+        while offset + head_size <= total {
+            let head = &*(base.add(offset) as *const SystemProcessInfoHead);
+            if head.unique_process_id as u32 == pid {
+                return Some(head.create_time);
+            }
+            if head.next_entry_offset == 0 {
+                break;
+            }
+            let step = head.next_entry_offset as usize;
+            if step < head_size {
+                break;
+            }
+            match offset.checked_add(step) {
+                Some(next) if next <= total => offset = next,
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+/// 恢复前确认 PID 仍属于当初冻结的同一个进程（创建时间一致），避免误恢复复用了 PID 的新进程
+fn same_process_alive(item: &ProcItem) -> bool {
+    if item.create_time == 0 {
+        return true;
+    }
+    match query_process_create_time(item.pid) {
+        Some(ct) => ct == item.create_time,
+        None => false,
+    }
+}
+
 pub fn suspend_process(item: &mut ProcItem, self_pid: u32) -> bool {
     if item.pid == self_pid || item.pid <= 4 {
         return false;
@@ -702,45 +802,65 @@ pub fn suspend_process(item: &mut ProcItem, self_pid: u32) -> bool {
 }
 
 pub fn resume_process(item: &mut ProcItem, restore_foreground: bool) {
-    unsafe {
-        let h_proc = win32::OpenProcess(PROCESS_SUSPEND_RESUME, 0, item.pid);
-        if !h_proc.is_null() {
-            let _ = win32::NtResumeProcess(h_proc);
-            win32::CloseHandle(h_proc);
-        }
-
-        let mut to_restore = item.saved_window_handles.clone();
-        if to_restore.is_empty() {
-            to_restore = get_process_windows(item.pid);
-        }
-        for &hwnd in to_restore.iter().rev() {
-            win32::ShowWindowAsync(hwnd as HWND, SW_RESTORE);
-        }
-        if restore_foreground {
-            if let Some(&first) = to_restore.first() {
-                win32::SetForegroundWindow(first as HWND);
-            }
-        }
-        item.is_suspended = false;
-        item.suspended_at = None;
-    }
-}
-
-pub fn resume_all_processes_sync(suspended: &mut HashMap<u32, ProcItem>, restore_windows: bool) {
-    let items: Vec<ProcItem> = suspended.drain().map(|(_, v)| v).collect();
-    for mut item in items {
+    if same_process_alive(item) {
         unsafe {
             let h_proc = win32::OpenProcess(PROCESS_SUSPEND_RESUME, 0, item.pid);
             if !h_proc.is_null() {
                 let _ = win32::NtResumeProcess(h_proc);
                 win32::CloseHandle(h_proc);
             }
-            if restore_windows {
-                for &hwnd in &item.saved_window_handles {
-                    win32::ShowWindowAsync(hwnd as HWND, SW_RESTORE);
+
+            let mut to_restore = item.saved_window_handles.clone();
+            if to_restore.is_empty() {
+                to_restore = get_process_windows(item.pid);
+            }
+            for &hwnd in to_restore.iter().rev() {
+                win32::ShowWindowAsync(hwnd as HWND, SW_RESTORE);
+            }
+            if restore_foreground {
+                if let Some(&first) = to_restore.first() {
+                    win32::SetForegroundWindow(first as HWND);
+                }
+            }
+        }
+    }
+    item.is_suspended = false;
+    item.suspended_at = None;
+    item.saved_window_handles.clear();
+}
+
+pub fn resume_all_processes_sync(suspended: &mut HashMap<u32, ProcItem>, restore_windows: bool) {
+    let items: Vec<ProcItem> = suspended.drain().map(|(_, v)| v).collect();
+    for mut item in items {
+        if same_process_alive(&item) {
+            unsafe {
+                let h_proc = win32::OpenProcess(PROCESS_SUSPEND_RESUME, 0, item.pid);
+                if !h_proc.is_null() {
+                    let _ = win32::NtResumeProcess(h_proc);
+                    win32::CloseHandle(h_proc);
+                }
+                if restore_windows {
+                    for &hwnd in &item.saved_window_handles {
+                        win32::ShowWindowAsync(hwnd as HWND, SW_RESTORE);
+                    }
                 }
             }
         }
         item.is_suspended = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_exe_suffix_handles_non_ascii() {
+        assert_eq!(strip_exe_suffix("你好"), "你好");
+        assert_eq!(strip_exe_suffix("notepad.exe"), "notepad");
+        assert_eq!(strip_exe_suffix("中文.exe"), "中文");
+        assert_eq!(strip_exe_suffix("A.EXE"), "A");
+        assert_eq!(strip_exe_suffix("abcd"), "abcd");
+        assert_eq!(strip_exe_suffix(""), "");
     }
 }
