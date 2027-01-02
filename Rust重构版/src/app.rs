@@ -42,6 +42,8 @@ enum HitId {
     HeaderCpu,
     Row(usize),
     Toast,
+    DialogYes,
+    DialogNo,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -278,6 +280,13 @@ struct AppState {
     toast_url: Option<String>,
     toast_until: Option<Instant>,
     toast_rect: RectF,
+    toast_center: bool,
+    dialog_visible: bool,
+    dialog_version: String,
+    dialog_url: String,
+    dialog_rect: RectF,
+    dialog_yes_rect: RectF,
+    dialog_no_rect: RectF,
     tracking_mouse: bool,
     sort_col: SortColumn,
     sort_desc: bool,
@@ -318,6 +327,8 @@ fn hit_key(id: HitId) -> u8 {
         HitId::HeaderCpu => 6,
         HitId::Row(i) => 10 + (i as u8),
         HitId::Toast => 7,
+        HitId::DialogYes => 8,
+        HitId::DialogNo => 9,
     }
 }
 
@@ -360,6 +371,13 @@ impl AppState {
             toast_url: None,
             toast_until: None,
             toast_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            toast_center: false,
+            dialog_visible: false,
+            dialog_version: String::new(),
+            dialog_url: String::new(),
+            dialog_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            dialog_yes_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            dialog_no_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             tracking_mouse: false,
             sort_col: SortColumn::Gpu,
             sort_desc: true,
@@ -558,10 +576,11 @@ impl AppState {
         }
     }
 
-    fn show_toast(&mut self, text: &str, kind: ToastKind, url: Option<String>, duration_ms: u64) {
+    fn show_toast(&mut self, text: &str, kind: ToastKind, url: Option<String>, duration_ms: u64, center: bool) {
         self.toast_text = text.to_string();
         self.toast_kind = kind;
         self.toast_url = url;
+        self.toast_center = center;
         self.toast_until = Some(Instant::now() + Duration::from_millis(duration_ms));
         if self.hwnd.is_null() {
             return;
@@ -569,6 +588,31 @@ impl AppState {
         unsafe {
             win32::SetTimer(self.hwnd, TIMER_TOAST_ID, 100, 0);
         }
+        self.invalidate();
+    }
+
+    fn show_center_notice(&mut self, text: &str, kind: ToastKind, duration_ms: u64) {
+        self.show_toast(text, kind, None, duration_ms, true);
+    }
+
+    fn show_update_dialog(&mut self, info: &UpdateInfo) {
+        self.dialog_visible = true;
+        self.dialog_version = info.version.clone();
+        self.dialog_url = info.url.clone();
+        self.toast_text.clear();
+        self.toast_url = None;
+        self.toast_until = None;
+        self.toast_center = false;
+        self.hovered = None;
+        self.invalidate();
+    }
+
+    fn close_update_dialog(&mut self) {
+        self.dialog_visible = false;
+        self.hovered = None;
+        self.dialog_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        self.dialog_yes_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        self.dialog_no_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         self.invalidate();
     }
 
@@ -583,14 +627,13 @@ impl AppState {
     fn request_update_check(&mut self, manual: bool) {
         if self.update_checking {
             if manual {
-                self.show_toast("正在检查更新，请稍候…", ToastKind::Info, None, 3000);
-                self.show_balloon("检查更新", "正在检查更新，请稍候…");
+                self.show_toast("正在检查更新，请稍候…", ToastKind::Info, None, 3000, false);
             }
             return;
         }
         self.update_checking = true;
         if manual {
-            self.show_toast("正在检查更新…", ToastKind::Info, None, 15000);
+            self.show_toast("正在检查更新…", ToastKind::Info, None, 15000, false);
         }
         let tx = self.tx_events.clone();
         let hwnd_val = self.hwnd as usize;
@@ -785,14 +828,16 @@ impl AppState {
                             if first_time {
                                 self.update_notified_tag = Some(info.version.clone());
                             }
-                            let msg = format!("发现新版本 {} · 点击前往下载", info.version);
-                            let url = info.url.clone();
-                            self.update_available = Some(info);
-                            self.show_toast(&msg, ToastKind::Update, Some(url), 8000);
-                            // 后台自动检查时额外发托盘气泡推送；手动检查已展示窗口内提示，避免重复打扰
-                            if first_time && !manual {
+                            let version = info.version.clone();
+                            self.update_available = Some(info.clone());
+                            let hidden = self.is_hidden || unsafe { win32::IsIconic(self.hwnd) != 0 };
+                            if manual || !hidden {
+                                // 手动检查，或窗口可见时的后台检查：弹出确认框询问是否立刻更新
+                                self.show_update_dialog(&info);
+                            } else if first_time {
+                                // 窗口藏在托盘时的后台推送：托盘气泡通知，点击托盘菜单前往下载
                                 self.show_balloon(
-                                    &format!("发现新版本 {}", self.update_available.as_ref().map(|u| u.version.as_str()).unwrap_or("")),
+                                    &format!("发现新版本 {}", version),
                                     "点击此处或托盘右键菜单前往 GitHub 下载",
                                 );
                             }
@@ -800,17 +845,17 @@ impl AppState {
                         Ok(None) => {
                             self.update_available = None;
                             if manual {
-                                self.show_toast(
+                                // 无更新：软件正中弹出大号胶囊气泡，约 2.6 秒后自动消失
+                                self.show_center_notice(
                                     &format!("当前已是最新版本 v{}", APP_VERSION),
                                     ToastKind::Success,
-                                    None,
-                                    4000,
+                                    2600,
                                 );
                             }
                         }
                         Err(_) => {
                             if manual {
-                                self.show_toast("检查更新失败，请检查网络后重试", ToastKind::Error, None, 4500);
+                                self.show_toast("检查更新失败，请检查网络后重试", ToastKind::Error, None, 4500, false);
                             }
                         }
                     }
@@ -858,6 +903,16 @@ impl AppState {
                 if let Some(url) = self.toast_url.clone() {
                     win32::open_url(&url);
                 }
+            }
+            HitId::DialogYes => {
+                let url = self.dialog_url.clone();
+                self.close_update_dialog();
+                if !url.is_empty() {
+                    win32::open_url(&url);
+                }
+            }
+            HitId::DialogNo => {
+                self.close_update_dialog();
             }
         }
         PostAction::None
@@ -1104,21 +1159,68 @@ impl AppState {
             });
         }
 
-        // 底部悬浮提示条（toast）：手动检查更新、发现更新等操作的结果反馈
+        // 底部悬浮提示条（toast）：手动检查更新的过程/失败反馈；无更新时切换为窗口正中的大号胶囊气泡
         self.toast_rect = if self.toast_is_active() {
-            let tw = (w - 64.0).clamp(260.0, 540.0);
-            RectF {
-                x: (w - tw) / 2.0,
-                y: h - 68.0,
-                width: tw,
-                height: 46.0,
+            if self.toast_center {
+                let nw = (w - 64.0).clamp(300.0, 430.0);
+                let nh = 116.0f32;
+                RectF {
+                    x: (w - nw) / 2.0,
+                    y: (h - nh) / 2.0,
+                    width: nw,
+                    height: nh,
+                }
+            } else {
+                let tw = (w - 64.0).clamp(260.0, 540.0);
+                RectF {
+                    x: (w - tw) / 2.0,
+                    y: h - 68.0,
+                    width: tw,
+                    height: 46.0,
+                }
             }
         } else {
             RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
         };
+
+        // 发现新版本时的确认弹窗：居中卡片 + “稍后”“立即更新”两个胶囊按钮
+        if self.dialog_visible {
+            let cw = (w - 80.0).clamp(380.0, 460.0);
+            let ch = 228.0f32;
+            let card = RectF {
+                x: (w - cw) / 2.0,
+                y: (h - ch) / 2.0,
+                width: cw,
+                height: ch,
+            };
+            let bw = 150.0f32;
+            let bh = 42.0f32;
+            let gap = 16.0f32;
+            let total = bw * 2.0 + gap;
+            let bx = card.x + (cw - total) / 2.0;
+            let by = card.y + ch - 62.0;
+            self.dialog_rect = card;
+            self.dialog_no_rect = RectF { x: bx, y: by, width: bw, height: bh };
+            self.dialog_yes_rect = RectF { x: bx + bw + gap, y: by, width: bw, height: bh };
+        } else {
+            self.dialog_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.dialog_yes_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.dialog_no_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        }
     }
 
     fn hit_test(&self, px: f32, py: f32) -> Option<HitId> {
+        if self.dialog_visible {
+            let inside = |r: RectF| px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height;
+            if inside(self.dialog_yes_rect) {
+                return Some(HitId::DialogYes);
+            }
+            if inside(self.dialog_no_rect) {
+                return Some(HitId::DialogNo);
+            }
+            // 弹窗模态：阻断下层控件命中
+            return None;
+        }
         if self.toast_is_active() {
             let r = self.toast_rect;
             if px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height {
@@ -1224,6 +1326,9 @@ impl AppState {
                 if self.toast_is_active() {
                     self.paint_toast(g);
                 }
+                if self.dialog_visible {
+                    self.paint_dialog(g, w as f32, h as f32);
+                }
 
                 win32::GdipDeleteGraphics(g);
             }
@@ -1240,6 +1345,25 @@ impl AppState {
     unsafe fn paint_toast(&self, g: *mut GpGraphics) {
         let rect = self.toast_rect;
         if rect.width <= 1.0 || rect.height <= 1.0 {
+            return;
+        }
+        if self.toast_center {
+            // 窗口正中的大号胶囊气泡（无更新时的结果提示），2.6 秒后自动消失
+            let (ft, fb, et, eb) = match self.toast_kind {
+                ToastKind::Success => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::FRESH_TOP, UiTheme::FRESH_BOTTOM),
+                ToastKind::Error => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::WARM_TOP, UiTheme::WARM_BOTTOM),
+                _ => (UiTheme::GLASS_TOP_HOVER, UiTheme::GLASS_BOTTOM_HOVER, UiTheme::ACTIVE_EDGE_TOP, UiTheme::ACTIVE_EDGE_BOTTOM),
+            };
+            theme::draw_rounded_card(g, rect, 999.0, ft, fb, et, eb, true);
+            theme::draw_text_fmt(
+                g,
+                &self.toast_text,
+                self.fonts.row_name,
+                self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                rect,
+                UiTheme::WHITE,
+                false,
+            );
             return;
         }
         let hovered = self.hovered == Some(HitId::Toast);
@@ -1265,6 +1389,92 @@ impl AppState {
             text_color,
             shadow,
         );
+    }
+
+    unsafe fn paint_dialog(&self, g: *mut GpGraphics, w: f32, h: f32) {
+        // 轻微压暗底层内容
+        let mut dim: *mut GpSolidFill = std::ptr::null_mut();
+        win32::GdipCreateSolidFill(theme::argb(150, 5, 8, 18), &mut dim);
+        if !dim.is_null() {
+            win32::GdipFillRectangle(g, dim as *mut GpBrush, 0.0, 0.0, w, h);
+            win32::GdipDeleteBrush(dim as *mut GpBrush);
+        }
+        let card = self.dialog_rect;
+        if card.width <= 1.0 || card.height <= 1.0 {
+            return;
+        }
+        theme::draw_rounded_card(
+            g,
+            card,
+            24.0,
+            theme::argb(248, 28, 40, 64),
+            theme::argb(240, 15, 21, 35),
+            UiTheme::ACTIVE_EDGE_TOP,
+            UiTheme::ACTIVE_EDGE_BOTTOM,
+            true,
+        );
+        let title = format!("发现新版本 {}", self.dialog_version);
+        let title_rect = RectF {
+            x: card.x + 20.0,
+            y: card.y + 26.0,
+            width: card.width - 40.0,
+            height: 38.0,
+        };
+        theme::draw_text_fmt(
+            g,
+            &title,
+            self.fonts.row_name,
+            self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+            title_rect,
+            UiTheme::WHITE,
+            false,
+        );
+        let msg_rect = RectF {
+            x: card.x + 24.0,
+            y: card.y + 72.0,
+            width: card.width - 48.0,
+            height: 58.0,
+        };
+        theme::draw_text_fmt(
+            g,
+            "是否立刻更新？确认后将打开 GitHub 发布页下载新版本。",
+            self.fonts.row_sub,
+            self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+            msg_rect,
+            UiTheme::TEXT_SECONDARY,
+            false,
+        );
+
+        let buttons = [
+            (HitId::DialogNo, self.dialog_no_rect, false, "稍后"),
+            (HitId::DialogYes, self.dialog_yes_rect, true, "立即更新"),
+        ];
+        for (id, rect, primary, label) in buttons {
+            if rect.width <= 1.0 {
+                continue;
+            }
+            let hovered = self.hovered == Some(id);
+            let pressed = self.pressed == Some(id);
+            let scale = self.scale_of(id);
+            let style = if primary {
+                CapsuleStyle::primary()
+            } else {
+                CapsuleStyle::glass()
+            };
+            let (ft, fb, et, eb) = style.resolve(hovered, pressed);
+            self.with_scale(g, rect, scale, |gg| {
+                theme::draw_rounded_card(*gg, rect, 999.0, ft, fb, et, eb, true);
+                theme::draw_text_fmt(
+                    *gg,
+                    label,
+                    self.fonts.btn,
+                    self.fonts.fmt_for(win32::StringAlignmentCenter, win32::StringAlignmentCenter),
+                    rect,
+                    UiTheme::WHITE,
+                    primary,
+                );
+            });
+        }
     }
 
     unsafe fn with_scale<F: FnOnce(&mut *mut GpGraphics)>(&self, g: *mut GpGraphics, rect: RectF, scale: f32, f: F) {
@@ -1628,6 +1838,9 @@ impl AppState {
             HitId::Toast => {
                 // Toast 在 paint() 中统一悬浮绘制
             }
+            HitId::DialogYes | HitId::DialogNo => {
+                // 确认弹窗按钮在 paint_dialog() 中绘制
+            }
         }
     }
 }
@@ -1849,6 +2062,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         s.toast_text.clear();
                         s.toast_url = None;
                         s.toast_until = None;
+                        s.toast_center = false;
                         s.toast_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
                         if s.hovered == Some(HitId::Toast) {
                             s.hovered = None;
@@ -1880,7 +2094,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut click_to_run: Option<HitId> = None;
             let handled = {
                 let s = &mut *ptr;
-                if s.handle_hotkey_key(vk) {
+                if s.dialog_visible {
+                    if msg == win32::WM_KEYDOWN {
+                        if vk == win32::VK_RETURN {
+                            click_to_run = Some(HitId::DialogYes);
+                        } else if vk == win32::VK_ESCAPE {
+                            click_to_run = Some(HitId::DialogNo);
+                        }
+                    }
+                    true
+                } else if s.handle_hotkey_key(vk) {
                     true
                 } else if msg == win32::WM_KEYDOWN && !s.is_recording_hotkey {
                     if vk == win32::VK_TAB {
@@ -1947,6 +2170,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             let hand = match hit {
                 Some(HitId::Toast) => s.toast_url.is_some(),
+                Some(HitId::DialogYes) | Some(HitId::DialogNo) => true,
                 Some(_) => true,
                 None => false,
             };
